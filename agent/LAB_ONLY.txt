@@ -1,0 +1,2 @@
+PCMonitor Windows CI laboratory candidate. Not an installable or operational release.
+No enrollment, scheduling, production network, or local device inspection.

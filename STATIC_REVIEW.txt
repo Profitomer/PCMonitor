@@ -1,0 +1,2 @@
+YAML parse PASS; all 8 operational scripts unconditional lab throw verified statically; marker absence CI cases present.
+No actual Windows parser/compiler/executable run, no GitHub push or CI dispatch.
