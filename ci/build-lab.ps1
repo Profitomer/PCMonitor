@@ -33,4 +33,7 @@ try{
  $sum=Join-Path $out 'SHA256SUMS.txt'
  @(Get-ChildItem -LiteralPath $out -File|Sort-Object Name|ForEach-Object{((Get-FileHash $_.FullName).Hash.ToLowerInvariant()+'  '+$_.Name)})|Set-Content -LiteralPath $sum -Encoding ASCII
  Write-Host ('LAB executable SHA256: '+(Get-FileHash $exe).Hash)
-}finally{Remove-Item -LiteralPath $build -Recurse -Force -ErrorAction SilentlyContinue}
+}finally{Remove-Item -LiteralPath $build -Recurse -Force -ErrorAction Stop}
+# Expected negative native tests leave LASTEXITCODE nonzero. Only a fully successful
+# build, assertions, artifact hashing and cleanup reach this explicit success exit.
+exit 0

@@ -1,2 +1,1 @@
-YAML parse PASS; all 8 operational scripts unconditional lab throw verified statically; marker absence CI cases present.
-No actual Windows parser/compiler/executable run, no GitHub push or CI dispatch.
+PASS exact relevant Git commit blobs, workflow and native/agent files unchanged, unconditional eight guards, success exit strictly after tests/hash/cleanup, negative exits checked, YAML parsed. Windows rerun NOT performed.

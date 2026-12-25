@@ -55,5 +55,5 @@ try{
  if(!$tamper){throw 'Tampered script passed verification'}
  & (Join-Path $tmp 'PCMonitorAgent.exe') --lab-selftest
  if($LASTEXITCODE -ne 2){throw 'Host accepted tampered agent'}
-}finally{Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue}
+}finally{Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction Stop}
 Write-Host 'LAB PASS: actual Windows parser, in-process host, executable process name/lifecycle, operational lockout, package integrity and tamper rejection.'
