@@ -1,0 +1,28 @@
+name: PCMonitor Windows candidate (unreleased)
+on:
+  push:
+    branches: [pcmonitor-v063-build]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: pcmonitor-v063-build
+  cancel-in-progress: false
+jobs:
+  build-candidate:
+    runs-on: windows-2022
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Compile and verify standalone candidate
+        shell: powershell
+        run: .\ci\build-candidate.ps1
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: PCMonitorSetup-v0.6.3-UNRELEASED
+          path: dist/
+          retention-days: 1
+          if-no-files-found: error

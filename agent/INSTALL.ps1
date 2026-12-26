@@ -1,6 +1,9 @@
-param([Parameter(Mandatory=$true)][string]$BaseUrl,[Parameter(Mandatory=$true)][string]$ExpectedManifestSha256,[switch]$ReenrollLegacy,[switch]$IncludeSoftware,[switch]$IncludeStartup,[switch]$IncludeProcessNames)
-throw 'LAB build: operation disabled; no enrollment or task changes'
+param([Parameter(Mandatory=$true)][string]$BaseUrl,[Parameter(Mandatory=$true)][string]$ExpectedManifestSha256,[Parameter(Mandatory=$true)][string]$ExpectedExeSha256,[switch]$ReenrollLegacy,[switch]$IncludeSoftware,[switch]$IncludeStartup,[switch]$IncludeProcessNames)
 $ErrorActionPreference='Stop'
+$exeSource=Join-Path $PSScriptRoot 'PCMonitorAgent.exe'
+if(!(Test-Path -LiteralPath $exeSource)){throw 'Native agent missing; do not install a source or LAB archive'}
+if(Test-Path -LiteralPath (Join-Path $PSScriptRoot 'LAB_ONLY.txt')){throw 'LAB package cannot install'}
+if($ExpectedExeSha256 -notmatch '^[A-Fa-f0-9]{64}$' -or (Get-FileHash -LiteralPath $exeSource -Algorithm SHA256).Hash -ne $ExpectedExeSha256){throw 'Native executable integrity failure'}
 & (Join-Path $PSScriptRoot 'VERIFY-PACKAGE.ps1') -ExpectedManifestSha256 $ExpectedManifestSha256
 $uri=$null
 if(![Uri]::TryCreate($BaseUrl,[UriKind]::Absolute,[ref]$uri) -or $uri.Scheme -ne 'https' -or $uri.Port -ne 443 -or $uri.UserInfo -or $uri.Query -or $uri.Fragment -or $uri.AbsolutePath -ne '/' -or $uri.GetLeftPart([UriPartial]::Authority) -ne $BaseUrl){throw 'Owner-approved exact HTTPS origin required'}
@@ -25,6 +28,8 @@ try{
   $rule=New-Object Security.AccessControl.FileSystemAccessRule($who,'FullControl','ContainerInherit,ObjectInherit','None','Allow');$acl.AddAccessRule($rule)
  };Set-Acl -LiteralPath $stage -AclObject $acl
  foreach($f in @('pcmonitor-agent.ps1','INSTALL.ps1','VERIFY-PACKAGE.ps1','START.ps1','STOP.ps1','STATUS.ps1','SNAPSHOT.ps1','UPDATE.ps1','UNINSTALL.ps1','AGENT_SHA256.txt')){Copy-Item -LiteralPath (Join-Path $PSScriptRoot $f) -Destination $stage}
+ Copy-Item -LiteralPath $exeSource -Destination $stage
+ if((Get-FileHash -LiteralPath (Join-Path $stage 'PCMonitorAgent.exe') -Algorithm SHA256).Hash -ne $ExpectedExeSha256){throw 'Staged executable integrity failure'}
  & (Join-Path $stage 'VERIFY-PACKAGE.ps1') -ExpectedManifestSha256 $ExpectedManifestSha256
  $grant=[Runtime.InteropServices.Marshal]::PtrToStringBSTR($ptr)
  if($grant -notmatch '^[A-Za-z0-9_-]{43}$'){throw 'Invalid grant'}
@@ -37,7 +42,7 @@ try{
  if(Get-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue){throw 'Existing task collision; refuse overwrite'}
  Move-Item -LiteralPath $stage -Destination $target;$moved=$true
  $user=[Security.Principal.WindowsIdentity]::GetCurrent().Name
- $action=New-ScheduledTaskAction -Execute 'powershell.exe' -Argument ('-NoProfile -File "'+(Join-Path $target 'pcmonitor-agent.ps1')+'"')
+ $action=New-ScheduledTaskAction -Execute (Join-Path $target 'PCMonitorAgent.exe') -WorkingDirectory $target
  $trigger=New-ScheduledTaskTrigger -AtLogOn -User $user
  $principal=New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
  $settings=New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
@@ -45,10 +50,10 @@ try{
  Start-ScheduledTask -TaskName $task
  # Bounded local confirmation, no repeated telemetry. Only disable legacy after verified new startup receipt and Running task.
  $deadline=[DateTime]::UtcNow.AddSeconds(90);$ok=$false
- do{Start-Sleep -Seconds 3;$statusPath=Join-Path $target 'status.json';if(Test-Path $statusPath){try{$status=Get-Content -LiteralPath $statusPath -Raw|ConvertFrom-Json;$ok=($status.success -eq $true -and $status.startup_verified -eq $true -and $status.channel_verified -eq $true -and (Get-ScheduledTask -TaskName $task).State -eq 'Running')}catch{}}}while(!$ok -and [DateTime]::UtcNow -lt $deadline)
+ do{Start-Sleep -Seconds 3;$statusPath=Join-Path $target 'status.json';if(Test-Path $statusPath){try{$status=Get-Content -LiteralPath $statusPath -Raw|ConvertFrom-Json;$ok=($status.success -eq $true -and $status.startup_verified -eq $true -and $status.channel_verified -eq $true -and $status.process -eq 'PCMonitorAgent' -and (Get-ScheduledTask -TaskName $task).State -eq 'Running')}catch{}}}while(!$ok -and [DateTime]::UtcNow -lt $deadline)
  if(!$ok){throw 'New task/startup not confirmed; old task untouched'}
  if($old){Disable-ScheduledTask -TaskName 'PCMonitorAgent' -ErrorAction Stop|Out-Null;try{Stop-ScheduledTask -TaskName 'PCMonitorAgent' -ErrorAction Stop}catch{Enable-ScheduledTask -TaskName 'PCMonitorAgent'|Out-Null;throw}}
- Write-Host 'New task confirmed; PowerShell fallback. No native binary claim.'
+ Write-Host 'New native task confirmed; startup and diagnostic channel receipt validated.'
 }catch{
  if($registered){Stop-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue;Unregister-ScheduledTask -TaskName $task -Confirm:$false -ErrorAction SilentlyContinue}
  # Preserve protected recovery config locally if enrollment occurred; no task remains scheduled.

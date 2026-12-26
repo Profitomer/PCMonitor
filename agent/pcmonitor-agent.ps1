@@ -1,6 +1,5 @@
 # PCMonitor v0.6 candidate. Windows PowerShell 5.1+. Read-only diagnostics; no remote process control.
 param([switch]$Once,[switch]$Inventory)
-throw 'LAB build: agent execution disabled; no telemetry or network'
 $ErrorActionPreference='Stop'
 $root=Join-Path $env:LOCALAPPDATA 'PCMonitor\v6'
 $configFile=Join-Path $root 'config.json'
@@ -19,7 +18,7 @@ function Write-Atomic($path,$value) {
  if(Test-Path -LiteralPath $path){[IO.File]::Replace($tmp,$path,$null)}else{[IO.File]::Move($tmp,$path)}
 }
 function Read-Local($path,$default) { try{return (Get-Content -LiteralPath $path -Raw -Encoding UTF8 | ConvertFrom-Json)}catch{return $default} }
-function Status($message,$ok=$true){try{Write-Atomic $statusFile @{timestamp=[DateTime]::UtcNow.ToString('o');success=$ok;message=$message;version='0.6.1';startup_verified=$script:startupVerified;channel_verified=$script:channelVerified;process='powershell.exe (fallback)'}}catch{}}
+function Status($message,$ok=$true){try{Write-Atomic $statusFile @{timestamp=[DateTime]::UtcNow.ToString('o');success=$ok;message=$message;version='0.6.1';startup_verified=$script:startupVerified;channel_verified=$script:channelVerified;process=[Diagnostics.Process]::GetCurrentProcess().ProcessName}}catch{}}
 function Get-SecretFromDpapi([string]$cipherText) {
  $secure=ConvertTo-SecureString -String $cipherText
  $ptr=[Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure)
@@ -184,7 +183,7 @@ $uri=$null;if(![Uri]::TryCreate([string]$cfg.base_url,[UriKind]::Absolute,[ref]$
 $token=[string]$cfg.device_token;$cfg.device_token=$null
 if($token -notmatch '^[A-Za-z0-9_-]{43}$'){throw 'Invalid device credential'}
 $null=Cheap-Sample
-if($Once){try{$r=Send-Report (Snapshot 'manual' $Inventory);Status 'Manual snapshot accepted';exit 0}catch{Status 'Manual snapshot not confirmed' $false;exit 1}}
+if($Once){try{$x=Snapshot 'manual' $Inventory;$r=Send-Report $x;if(!$r.ok -or $r.snapshot_id -ne $x.snapshot_id){throw 'Manual report receipt missing'};Status 'Manual snapshot accepted';exit 0}catch{Status 'Manual snapshot not confirmed' $false;exit 1}}
 $mutex=[Threading.Mutex]::new($false,'Local\PCMonitorAgent-v6')
 if(!$mutex.WaitOne(0)){exit 0}
 try{

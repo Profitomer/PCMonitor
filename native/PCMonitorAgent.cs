@@ -6,9 +6,9 @@ using System.Management.Automation;
 using System.Management.Automation.Language;
 using System.Reflection;
 [assembly:AssemblyTitle("PCMonitorAgent")]
-[assembly:AssemblyDescription("PCMonitor Windows PowerShell host — laboratory build")]
-[assembly:AssemblyVersion("0.6.1.0")]
-[assembly:AssemblyFileVersion("0.6.1.0")]
+[assembly:AssemblyDescription("PCMonitor Windows PowerShell host — native release candidate")]
+[assembly:AssemblyVersion("0.6.3.0")]
+[assembly:AssemblyFileVersion("0.6.3.0")]
 public static class PCMonitorAgent {
  static bool HashOk(string path) {
   using(var sha=SHA256.Create()) using(var file=File.OpenRead(path)) {

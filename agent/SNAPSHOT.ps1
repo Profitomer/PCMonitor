@@ -1,3 +1,5 @@
 param([switch]$Inventory)
-throw 'LAB build: operation disabled; no enrollment or task changes'
-& (Join-Path $env:LOCALAPPDATA 'PCMonitor\v6\pcmonitor-agent.ps1') -Once -Inventory:$Inventory
+$exe=Join-Path $env:LOCALAPPDATA 'PCMonitor\v6\PCMonitorAgent.exe'
+if(!(Test-Path -LiteralPath $exe)){throw 'Native agent unavailable'}
+if($Inventory){& $exe --once --inventory}else{& $exe --once}
+if($LASTEXITCODE -ne 0){throw 'Snapshot not confirmed'}

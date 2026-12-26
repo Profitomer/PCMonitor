@@ -1,5 +1,4 @@
 param([switch]$Purge,[switch]$OwnerRevocationConfirmed)
-throw 'LAB build: operation disabled; no task changes'
 $ErrorActionPreference='Stop'
 $target=Join-Path $env:LOCALAPPDATA 'PCMonitor\v6'
 if($Purge -and !$OwnerRevocationConfirmed){throw 'Owner must independently verify device revoked before local purge'}

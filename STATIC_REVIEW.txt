@@ -1,1 +1,0 @@
-PASS exact relevant Git commit blobs, workflow and native/agent files unchanged, unconditional eight guards, success exit strictly after tests/hash/cleanup, negative exits checked, YAML parsed. Windows rerun NOT performed.
