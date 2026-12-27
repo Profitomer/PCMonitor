@@ -56,18 +56,29 @@ try{
  $null=Export-PfxCertificate -Cert $leaf -FilePath $pfx -Password $sec -ChainOption EndEntityCertOnly -CryptoAlgorithmOption AES256_SHA256
  $pfxPass=$null;$sec.Dispose()
  Mark-LabStage 'STAGE PASS' 'certificate-pfx'
- Set-LabStage 'certificate-trust'
+ Set-LabStage 'certificate-export'
  $cer=Join-Path $lab 'ca-cert.cer'
  $null=Export-Certificate -Cert $ca -FilePath $cer -Type CERT
- $cert=Import-Certificate -FilePath $cer -CertStoreLocation Cert:\CurrentUser\Root
+ $exported=New-Object Security.Cryptography.X509Certificates.X509Certificate2($cer)
+ Assert ($exported.Thumbprint -eq $ca.Thumbprint -and !$exported.HasPrivateKey) 'Exported CA mismatch'
+ $exported.Dispose()
+ Mark-LabStage 'STAGE PASS' 'certificate-export'
+ Set-LabStage 'certificate-import'
+ Assert (!(Test-Path -LiteralPath ('Cert:\CurrentUser\Root\'+$ca.Thumbprint))) 'Root unexpectedly exists'
+ $certutil=(Get-Command certutil.exe).Source
+ $pTrust=Start-Process -FilePath $certutil -ArgumentList @('-user','-f','-addstore','Root',('"'+$cer+'"')) -PassThru -NoNewWindow -RedirectStandardOutput (Join-Path $lab 'certutil.out') -RedirectStandardError (Join-Path $lab 'certutil.err')
+ try{if(!$pTrust.WaitForExit(25000)){$pTrust.Kill();throw 'Certificate import timeout'};Assert ($pTrust.ExitCode -eq 0) 'Certificate import exit failure'}finally{$pTrust.Dispose()}
+ $cert=Get-Item -LiteralPath ('Cert:\CurrentUser\Root\'+$ca.Thumbprint)
  Assert ($cert -and $cert.Thumbprint -eq $ca.Thumbprint -and (Test-Path -LiteralPath ('Cert:\CurrentUser\Root\'+$cert.Thumbprint))) 'Temporary CA trust import failed'
+ Mark-LabStage 'STAGE PASS' 'certificate-import'
+ Set-LabStage 'certificate-chain'
  $chain=New-Object Security.Cryptography.X509Certificates.X509Chain
  try{
   $chain.ChainPolicy.RevocationMode=[Security.Cryptography.X509Certificates.X509RevocationMode]::NoCheck
   $null=$chain.ChainPolicy.ApplicationPolicy.Add((New-Object Security.Cryptography.Oid '1.3.6.1.5.5.7.3.1'))
   Assert ($chain.Build($leaf) -and $chain.ChainElements.Count -eq 2 -and $chain.ChainElements[1].Certificate.Thumbprint -eq $ca.Thumbprint) 'Temporary CA chain validation failed'
  }finally{$chain.Dispose()}
- Mark-LabStage 'STAGE PASS' 'certificate-trust'
+ Mark-LabStage 'STAGE PASS' 'certificate-chain'
  [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12
  Set-LabStage 'certificate-fixture'
  $script:admin=Random-Token;$adminFile=Join-Path $lab 'fixture-admin.txt'
@@ -168,7 +179,7 @@ try{
  try{if($deviceId -and $fixture -and !$fixture.HasExited){$null=Api POST revoke @{id=$deviceId}}}catch{$cleanupErrors+='fixture revoke'}
  try{if(Get-ScheduledTask $task -ErrorAction SilentlyContinue){Stop-ScheduledTask $task -ErrorAction SilentlyContinue;Unregister-ScheduledTask $task -Confirm:$false}}catch{$cleanupErrors+='task'}
  try{if($fixture -and !$fixture.HasExited){Stop-Process -Id $fixture.Id -Force}}catch{$cleanupErrors+='fixture process'}
- try{if($cert){Remove-Item -LiteralPath ('Cert:\CurrentUser\Root\'+$cert.Thumbprint)}}catch{$cleanupErrors+='certificate'}
+ try{if($ca -and (Test-Path -LiteralPath ('Cert:\CurrentUser\Root\'+$ca.Thumbprint))){Remove-Item -LiteralPath ('Cert:\CurrentUser\Root\'+$ca.Thumbprint) -Force}}catch{$cleanupErrors+='certificate'}
  try{foreach($item in @($leaf,$ca)){if($item){Remove-Item -LiteralPath ('Cert:\CurrentUser\My\'+$item.Thumbprint) -DeleteKey -Force}}}catch{$cleanupErrors+='certificate private keys'}
  try{if(Test-Path $target){Remove-Item -LiteralPath $target -Recurse -Force};if(Test-Path (Split-Path $target)){Remove-Item -LiteralPath (Split-Path $target) -Recurse -Force}}catch{$cleanupErrors+='synthetic install'}
  try{if(Test-Path $lab){Remove-Item -LiteralPath $lab -Recurse -Force}}catch{$cleanupErrors+='lab directory'}

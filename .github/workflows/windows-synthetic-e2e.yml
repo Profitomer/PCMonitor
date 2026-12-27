@@ -10,7 +10,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   isolated:
-    if: github.event.head_commit.message == 'Stream bounded synthetic stage markers (one retry)' && github.run_attempt == 1 && github.event.repository.private == false
+    if: github.event.head_commit.message == 'Validate temporary root import and chain (one retry)' && github.run_attempt == 1 && github.event.repository.private == false
     runs-on: windows-2022
     timeout-minutes: 14
     steps:
@@ -33,7 +33,7 @@ jobs:
           $ErrorActionPreference='Stop'
           $setup=Join-Path $env:RUNNER_TEMP 'pcmonitor-exact-input\PCMonitorSetup-x64.exe'
           if ((Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash -ne 'AFF42BB1DA740DE7BF3FCCB7C4C1A163909AD3C394E02A027D03C8E78B78C96D') { throw 'Pinned artifact mismatch' }
-          foreach ($cmd in @('node.exe','New-SelfSignedCertificate','Export-PfxCertificate','Get-ScheduledTask','Import-Certificate')) { $null=Get-Command $cmd -ErrorAction Stop }
+          foreach ($cmd in @('node.exe','New-SelfSignedCertificate','Export-PfxCertificate','Get-ScheduledTask','certutil.exe')) { $null=Get-Command $cmd -ErrorAction Stop }
           $stageFile=Join-Path $env:RUNNER_TEMP 'pcmonitor-e2e-stage.txt'
           $localLog=Join-Path $env:RUNNER_TEMP 'pcmonitor-e2e-local-output.log'
           $localErr=Join-Path $env:RUNNER_TEMP 'pcmonitor-e2e-local-error.log'
@@ -52,7 +52,7 @@ jobs:
               if(Test-Path -LiteralPath $stageFile){
                 $lines=@(Get-Content -LiteralPath $stageFile -ErrorAction SilentlyContinue)
                 for($i=$seen;$i -lt $lines.Count;$i++){
-                  if($lines[$i] -match '^SYNTHETIC E2E (STAGE BEGIN|STAGE PASS|FAILURE STAGE): (preflight|certificate-ca|certificate-leaf|certificate-pfx|certificate-trust|certificate-fixture|package|install|enrollment|diagnostic|update|rollback|stop|cleanup|complete)$'){
+                  if($lines[$i] -match '^SYNTHETIC E2E (STAGE BEGIN|STAGE PASS|FAILURE STAGE): (preflight|certificate-ca|certificate-leaf|certificate-pfx|certificate-export|certificate-import|certificate-chain|certificate-fixture|package|install|enrollment|diagnostic|update|rollback|stop|cleanup|complete)$'){
                     $kind=$Matches[1];$stage=$Matches[2]
                     Write-Host $lines[$i]
                     if($kind -eq 'STAGE BEGIN'){$lastStage=$stage;$stageStarted=[DateTime]::UtcNow}
