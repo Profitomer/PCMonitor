@@ -10,7 +10,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   isolated:
-    if: github.event.head_commit.message == 'Validate temporary root import and chain (one retry)' && github.run_attempt == 1 && github.event.repository.private == false
+    if: github.event.head_commit.message == 'Validate ephemeral machine root trust (one retry)' && github.run_attempt == 1 && github.event.repository.private == false
     runs-on: windows-2022
     timeout-minutes: 14
     steps:

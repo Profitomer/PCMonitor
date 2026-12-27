@@ -64,12 +64,14 @@ try{
  $exported.Dispose()
  Mark-LabStage 'STAGE PASS' 'certificate-export'
  Set-LabStage 'certificate-import'
- Assert (!(Test-Path -LiteralPath ('Cert:\CurrentUser\Root\'+$ca.Thumbprint))) 'Root unexpectedly exists'
+ $principal=New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+ Assert ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) 'Ephemeral runner administrator required'
+ Assert (!(Test-Path -LiteralPath ('Cert:\LocalMachine\Root\'+$ca.Thumbprint))) 'Root unexpectedly exists'
  $certutil=(Get-Command certutil.exe).Source
- $pTrust=Start-Process -FilePath $certutil -ArgumentList @('-user','-f','-addstore','Root',('"'+$cer+'"')) -PassThru -NoNewWindow -RedirectStandardOutput (Join-Path $lab 'certutil.out') -RedirectStandardError (Join-Path $lab 'certutil.err')
+ $pTrust=Start-Process -FilePath $certutil -ArgumentList @('-f','-addstore','Root',('"'+$cer+'"')) -PassThru -NoNewWindow -RedirectStandardOutput (Join-Path $lab 'certutil.out') -RedirectStandardError (Join-Path $lab 'certutil.err')
  try{if(!$pTrust.WaitForExit(25000)){$pTrust.Kill();throw 'Certificate import timeout'};Assert ($pTrust.ExitCode -eq 0) 'Certificate import exit failure'}finally{$pTrust.Dispose()}
- $cert=Get-Item -LiteralPath ('Cert:\CurrentUser\Root\'+$ca.Thumbprint)
- Assert ($cert -and $cert.Thumbprint -eq $ca.Thumbprint -and (Test-Path -LiteralPath ('Cert:\CurrentUser\Root\'+$cert.Thumbprint))) 'Temporary CA trust import failed'
+ $cert=Get-Item -LiteralPath ('Cert:\LocalMachine\Root\'+$ca.Thumbprint)
+ Assert ($cert -and $cert.Thumbprint -eq $ca.Thumbprint -and (Test-Path -LiteralPath ('Cert:\LocalMachine\Root\'+$cert.Thumbprint))) 'Temporary CA trust import failed'
  Mark-LabStage 'STAGE PASS' 'certificate-import'
  Set-LabStage 'certificate-chain'
  $chain=New-Object Security.Cryptography.X509Certificates.X509Chain
@@ -179,7 +181,7 @@ try{
  try{if($deviceId -and $fixture -and !$fixture.HasExited){$null=Api POST revoke @{id=$deviceId}}}catch{$cleanupErrors+='fixture revoke'}
  try{if(Get-ScheduledTask $task -ErrorAction SilentlyContinue){Stop-ScheduledTask $task -ErrorAction SilentlyContinue;Unregister-ScheduledTask $task -Confirm:$false}}catch{$cleanupErrors+='task'}
  try{if($fixture -and !$fixture.HasExited){Stop-Process -Id $fixture.Id -Force}}catch{$cleanupErrors+='fixture process'}
- try{if($ca -and (Test-Path -LiteralPath ('Cert:\CurrentUser\Root\'+$ca.Thumbprint))){Remove-Item -LiteralPath ('Cert:\CurrentUser\Root\'+$ca.Thumbprint) -Force}}catch{$cleanupErrors+='certificate'}
+ try{if($ca -and (Test-Path -LiteralPath ('Cert:\LocalMachine\Root\'+$ca.Thumbprint))){Remove-Item -LiteralPath ('Cert:\LocalMachine\Root\'+$ca.Thumbprint) -Force;Assert (!(Test-Path -LiteralPath ('Cert:\LocalMachine\Root\'+$ca.Thumbprint))) 'Temporary root cleanup failed'}}catch{$cleanupErrors+='certificate'}
  try{foreach($item in @($leaf,$ca)){if($item){Remove-Item -LiteralPath ('Cert:\CurrentUser\My\'+$item.Thumbprint) -DeleteKey -Force}}}catch{$cleanupErrors+='certificate private keys'}
  try{if(Test-Path $target){Remove-Item -LiteralPath $target -Recurse -Force};if(Test-Path (Split-Path $target)){Remove-Item -LiteralPath (Split-Path $target) -Recurse -Force}}catch{$cleanupErrors+='synthetic install'}
  try{if(Test-Path $lab){Remove-Item -LiteralPath $lab -Recurse -Force}}catch{$cleanupErrors+='lab directory'}
