@@ -3,9 +3,13 @@
 param(
  [Parameter(Mandatory=$true)][string]$SetupExe,
  [Parameter(Mandatory=$true)][ValidatePattern('^[a-fA-F0-9]{64}$')][string]$SetupSha256,
- [Parameter(Mandatory=$true)][switch]$DisposableWindowsLab
+ [Parameter(Mandatory=$true)][switch]$DisposableWindowsLab,
+ [Parameter(Mandatory=$true)][string]$StageFile
 )
 $ErrorActionPreference='Stop'
+function Set-LabStage([string]$stage){$script:labStage=$stage;[IO.File]::AppendAllText($StageFile,('SYNTHETIC E2E STAGE BEGIN: '+$stage+[Environment]::NewLine))}
+function Mark-LabStage([string]$kind,[string]$stage){[IO.File]::AppendAllText($StageFile,('SYNTHETIC E2E '+$kind+': '+$stage+[Environment]::NewLine))}
+Set-LabStage 'preflight'
 if(!$DisposableWindowsLab -or $env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or !$env:RUNNER_TEMP){throw 'Disposable GitHub Windows lab only'}
 if($env:OS -ne 'Windows_NT' -or $PSVersionTable.PSVersion.Major -ne 5){throw 'Requires Windows PowerShell 5.1'}
 if($SetupSha256.ToLowerInvariant() -ne 'aff42bb1da740de7bf3fccb7c4c1a163909ad3c394e02a027d03c8e78b78c96d'){throw 'This harness accepts only the pinned v0.6.3 candidate'}
@@ -17,7 +21,7 @@ if((Test-Path (Split-Path $target)) -or (Get-ScheduledTask -TaskName PCMonitorAg
 if(Get-NetTCPConnection -LocalPort 443 -State Listen -ErrorAction SilentlyContinue){throw 'Port 443 is occupied'}
 $lab=Join-Path $env:RUNNER_TEMP ('PCMonitor-E2E-'+[Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory $lab|Out-Null
-$fixture=$null;$cert=$null;$ca=$null;$leaf=$null;$testSucceeded=$false;$deviceId=$null;$script:labStage='preflight'
+$fixture=$null;$cert=$null;$ca=$null;$leaf=$null;$testSucceeded=$false;$deviceId=$null
 function Assert($v,[string]$msg){if(!$v){throw $msg}}
 function Wait-Check([scriptblock]$condition,[int]$seconds=120){
  $end=[DateTime]::UtcNow.AddSeconds($seconds)
@@ -37,22 +41,22 @@ function Api([string]$method,[string]$path,$data=$null){
  return Invoke-RestMethod @args
 }
 try{
- $script:labStage='certificate-ca'
+ Set-LabStage 'certificate-ca'
  $ca=New-SelfSignedCertificate -Type Custom -Subject ('CN=PCMonitor Disposable CA '+[Guid]::NewGuid().ToString('N')) -CertStoreLocation 'Cert:\CurrentUser\My' -KeyAlgorithm RSA -KeyLength 2048 -HashAlgorithm SHA256 -KeyExportPolicy NonExportable -KeyUsage CertSign,CRLSign -TextExtension @('2.5.29.19={critical}{text}ca=1&pathlength=0') -NotBefore (Get-Date).AddMinutes(-5) -NotAfter (Get-Date).AddHours(2)
  Assert ($ca.HasPrivateKey) 'Temporary CA private key missing'
- Write-Host 'SYNTHETIC E2E STAGE PASS: certificate-ca'
- $script:labStage='certificate-leaf'
+ Mark-LabStage 'STAGE PASS' 'certificate-ca'
+ Set-LabStage 'certificate-leaf'
  $leaf=New-SelfSignedCertificate -Type Custom -Subject 'CN=localhost' -DnsName localhost -CertStoreLocation 'Cert:\CurrentUser\My' -Signer $ca -KeyAlgorithm RSA -KeyLength 2048 -HashAlgorithm SHA256 -KeyExportPolicy Exportable -KeyUsage DigitalSignature,KeyEncipherment -TextExtension @('2.5.29.19={critical}{text}ca=0','2.5.29.37={text}1.3.6.1.5.5.7.3.1') -NotBefore (Get-Date).AddMinutes(-5) -NotAfter (Get-Date).AddHours(1)
  Assert ($leaf.HasPrivateKey) 'Temporary leaf private key missing'
- Write-Host 'SYNTHETIC E2E STAGE PASS: certificate-leaf'
- $script:labStage='certificate-pfx'
+ Mark-LabStage 'STAGE PASS' 'certificate-leaf'
+ Set-LabStage 'certificate-pfx'
  $pfx=Join-Path $lab 'tls.pfx';$passFile=Join-Path $lab 'fixture-pfx-password.txt';$pfxPass=Random-Token
  [IO.File]::WriteAllText($passFile,$pfxPass)
  $sec=ConvertTo-SecureString $pfxPass -AsPlainText -Force
  $null=Export-PfxCertificate -Cert $leaf -FilePath $pfx -Password $sec -ChainOption EndEntityCertOnly -CryptoAlgorithmOption AES256_SHA256
  $pfxPass=$null;$sec.Dispose()
- Write-Host 'SYNTHETIC E2E STAGE PASS: certificate-pfx'
- $script:labStage='certificate-trust'
+ Mark-LabStage 'STAGE PASS' 'certificate-pfx'
+ Set-LabStage 'certificate-trust'
  $cer=Join-Path $lab 'ca-cert.cer'
  $null=Export-Certificate -Cert $ca -FilePath $cer -Type CERT
  $cert=Import-Certificate -FilePath $cer -CertStoreLocation Cert:\CurrentUser\Root
@@ -63,17 +67,17 @@ try{
   $null=$chain.ChainPolicy.ApplicationPolicy.Add((New-Object Security.Cryptography.Oid '1.3.6.1.5.5.7.3.1'))
   Assert ($chain.Build($leaf) -and $chain.ChainElements.Count -eq 2 -and $chain.ChainElements[1].Certificate.Thumbprint -eq $ca.Thumbprint) 'Temporary CA chain validation failed'
  }finally{$chain.Dispose()}
- Write-Host 'SYNTHETIC E2E STAGE PASS: certificate-trust'
+ Mark-LabStage 'STAGE PASS' 'certificate-trust'
  [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12
- $script:labStage='certificate-fixture'
+ Set-LabStage 'certificate-fixture'
  $script:admin=Random-Token;$adminFile=Join-Path $lab 'fixture-admin.txt'
  [IO.File]::WriteAllText($adminFile,$script:admin)
  $node=(Get-Command node.exe).Source
  $fixture=Start-Process -FilePath $node -ArgumentList @('"'+(Join-Path $PSScriptRoot 'fixture.mjs')+'"','"'+$pfx+'"','"'+$passFile+'"','"'+$adminFile+'"','443','--pfx') -PassThru -RedirectStandardOutput (Join-Path $lab 'fixture.log') -RedirectStandardError (Join-Path $lab 'fixture.err')
  Wait-Check {if($fixture.HasExited){throw 'Fixture exited'};try{(Api GET health).test_only -eq $true}catch{$false}} 30
  Remove-Item -LiteralPath $passFile,$pfx -Force
- Write-Host 'SYNTHETIC E2E STAGE PASS: certificate-fixture'
- $script:labStage='package'
+ Mark-LabStage 'STAGE PASS' 'certificate-fixture'
+ Set-LabStage 'package'
  & $setup --verify-package;Assert ($LASTEXITCODE -eq 0) 'Native setup verification failed'
  # Extract exact embedded bytes from the already hash-verified setup; do not
  # execute interactive installer UI automatically. Only synthetic prompt values
@@ -86,7 +90,7 @@ try{
  $exeHash=(Get-FileHash (Join-Path $package 'PCMonitorAgent.exe')).Hash
  & (Join-Path $package 'PCMonitorAgent.exe') --lab-selftest
  Assert ($LASTEXITCODE -eq 0) 'Native host selftest failed'
- $script:labStage='install'
+ Set-LabStage 'install'
  $grant=(Api POST grant).grant
  & {
   param($package,$manifest,$exeHash,$grant)
@@ -95,7 +99,7 @@ try{
   & (Join-Path $package 'INSTALL.ps1') -BaseUrl 'https://localhost' -ExpectedManifestSha256 $manifest -ExpectedExeSha256 $exeHash
  } $package $manifest $exeHash $grant
  $grant=$null
- $script:labStage='enrollment'
+ Set-LabStage 'enrollment'
  $state=Api GET state;Assert (@($state.devices).Count -eq 1) 'Enrollment not unique'
  $d=@($state.devices)[0];$deviceId=$d.id
  Assert ($d.startup -and $d.connected -and !$d.revoked) 'Startup receipt + channel missing'
@@ -111,12 +115,12 @@ try{
  Assert ($acl.AreAccessRulesProtected) 'Install ACL inherits permissions'
  $sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
  foreach($a in $acl.Access){Assert (@($sid,'S-1-5-18') -contains $a.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value) 'Unexpected ACL principal'}
- $script:labStage='diagnostic'
+ Set-LabStage 'diagnostic'
  $requestAt=[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
  $cmd=(Api POST diagnostic @{id=$deviceId}).command_id
  Assert-FreshReceipt $deviceId $requestAt $cmd
  # Successful same-version update: exercise the actual UPDATE.ps1 before failure injection.
- $script:labStage='update'
+ Set-LabStage 'update'
  $beforeUpdate=[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
  $preUpdateConfig=(Get-FileHash (Join-Path $target 'config.json')).Hash
  & (Join-Path $package 'UPDATE.ps1') -ExpectedManifestSha256 $manifest -ExpectedExeSha256 $exeHash
@@ -126,7 +130,7 @@ try{
  Assert-FreshReceipt $deviceId $requestAt $cmd
  # Deliberate same-version rollback regression: reject first startup after update;
  # prior verified package must be restored; not proof of cross-version update safety.
- $script:labStage='rollback'
+ Set-LabStage 'rollback'
  $oldHashes=@{};foreach($n in $names){$oldHashes[$n]=(Get-FileHash (Join-Path $target $n)).Hash}
  $oldConfig=(Get-FileHash (Join-Path $target 'config.json')).Hash
  $null=Api POST reject-next-startup @{id=$deviceId}
@@ -139,7 +143,7 @@ try{
  Wait-Check {$d=@((Api GET state).devices)[0];$d.connected -and $d.startup.received_at -ge $beforeRollback -and (Get-ScheduledTask $task).State -eq 'Running'}
  $requestAt=[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds();$cmd=(Api POST diagnostic @{id=$deviceId}).command_id
  Assert-FreshReceipt $deviceId $requestAt $cmd
- $script:labStage='stop'
+ Set-LabStage 'stop'
  & (Join-Path $target 'STOP.ps1')
  Wait-Check {(Get-ScheduledTask $task).State -eq 'Disabled' -and -not @((Api GET state).devices)[0].connected}
  # Manual updater must preserve stopped/disabled state (not silently restart).
@@ -156,9 +160,10 @@ try{
  Assert (@((Api GET state).devices)[0].revoked) 'Revocation missing'
  $testSucceeded=$true
 }catch{
- Write-Host ('SYNTHETIC E2E FAILURE STAGE: '+$script:labStage)
+ Mark-LabStage 'FAILURE STAGE' $script:labStage
  throw ('Synthetic E2E failed at '+$script:labStage+'; no sensitive details emitted')
 }finally{
+ Set-LabStage 'cleanup'
  $cleanupErrors=@()
  try{if($deviceId -and $fixture -and !$fixture.HasExited){$null=Api POST revoke @{id=$deviceId}}}catch{$cleanupErrors+='fixture revoke'}
  try{if(Get-ScheduledTask $task -ErrorAction SilentlyContinue){Stop-ScheduledTask $task -ErrorAction SilentlyContinue;Unregister-ScheduledTask $task -Confirm:$false}}catch{$cleanupErrors+='task'}
@@ -170,4 +175,5 @@ try{
  if($cleanupErrors.Count){throw ('Cleanup incomplete: '+($cleanupErrors -join ', '))}
 }
 if(!$testSucceeded){throw 'E2E not verified'}
+Mark-LabStage 'STAGE PASS' 'complete'
 Write-Host 'LOCAL FIXTURE E2E PASS (not real backend or production authorization)'

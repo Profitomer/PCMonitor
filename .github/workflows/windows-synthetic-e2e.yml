@@ -10,7 +10,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   isolated:
-    if: github.event.head_commit.message == 'Use native Windows temporary CA for isolated TLS (one retry)' && github.run_attempt == 1 && github.event.repository.private == false
+    if: github.event.head_commit.message == 'Stream bounded synthetic stage markers (one retry)' && github.run_attempt == 1 && github.event.repository.private == false
     runs-on: windows-2022
     timeout-minutes: 14
     steps:
@@ -34,16 +34,45 @@ jobs:
           $setup=Join-Path $env:RUNNER_TEMP 'pcmonitor-exact-input\PCMonitorSetup-x64.exe'
           if ((Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash -ne 'AFF42BB1DA740DE7BF3FCCB7C4C1A163909AD3C394E02A027D03C8E78B78C96D') { throw 'Pinned artifact mismatch' }
           foreach ($cmd in @('node.exe','New-SelfSignedCertificate','Export-PfxCertificate','Get-ScheduledTask','Import-Certificate')) { $null=Get-Command $cmd -ErrorAction Stop }
+          $stageFile=Join-Path $env:RUNNER_TEMP 'pcmonitor-e2e-stage.txt'
           $localLog=Join-Path $env:RUNNER_TEMP 'pcmonitor-e2e-local-output.log'
+          $localErr=Join-Path $env:RUNNER_TEMP 'pcmonitor-e2e-local-error.log'
+          $harness=(Resolve-Path .\synthetic-e2e\Invoke-E2E.ps1).Path
+          $exe=(Get-Command powershell.exe).Source
+          $p=$null
+          $lastStage='preflight'
+          $stageStarted=[DateTime]::UtcNow
+          $deadline=$stageStarted.AddMinutes(12)
+          $seen=0
+          $pass=$false
+          $exitedSeen=$false
           try {
-            & .\synthetic-e2e\Invoke-E2E.ps1 -SetupExe $setup -SetupSha256 'aff42bb1da740de7bf3fccb7c4c1a163909ad3c394e02a027d03c8e78b78c96d' -DisposableWindowsLab *> $localLog
-            if (!(Select-String -LiteralPath $localLog -SimpleMatch 'LOCAL FIXTURE E2E PASS' -Quiet)) { throw 'Expected synthetic success marker missing' }
+            $p=Start-Process -FilePath $exe -ArgumentList @('-NoLogo','-NoProfile','-NonInteractive','-File',('"'+$harness+'"'),'-SetupExe',('"'+$setup+'"'),'-SetupSha256','aff42bb1da740de7bf3fccb7c4c1a163909ad3c394e02a027d03c8e78b78c96d','-DisposableWindowsLab','-StageFile',('"'+$stageFile+'"')) -PassThru -RedirectStandardOutput $localLog -RedirectStandardError $localErr
+            do {
+              if(Test-Path -LiteralPath $stageFile){
+                $lines=@(Get-Content -LiteralPath $stageFile -ErrorAction SilentlyContinue)
+                for($i=$seen;$i -lt $lines.Count;$i++){
+                  if($lines[$i] -match '^SYNTHETIC E2E (STAGE BEGIN|STAGE PASS|FAILURE STAGE): (preflight|certificate-ca|certificate-leaf|certificate-pfx|certificate-trust|certificate-fixture|package|install|enrollment|diagnostic|update|rollback|stop|cleanup|complete)$'){
+                    $kind=$Matches[1];$stage=$Matches[2]
+                    Write-Host $lines[$i]
+                    if($kind -eq 'STAGE BEGIN'){$lastStage=$stage;$stageStarted=[DateTime]::UtcNow}
+                    if($kind -eq 'STAGE PASS' -and $stage -eq 'complete'){$pass=$true}
+                  }
+                }
+                $seen=$lines.Count
+              }
+              $p.Refresh()
+              if($p.HasExited){if($exitedSeen){break};$exitedSeen=$true;Start-Sleep -Milliseconds 500;continue}
+              $maxSeconds=if($lastStage -in @('install','update','rollback','stop')){180}else{90}
+              if([DateTime]::UtcNow -ge $deadline -or ([DateTime]::UtcNow-$stageStarted).TotalSeconds -ge $maxSeconds){
+                Write-Host ('SYNTHETIC E2E STAGE TIMEOUT: '+$lastStage)
+                throw 'Bounded stage timeout'
+              }
+              Start-Sleep -Milliseconds 500
+            }while($true)
+            if($p.ExitCode -ne 0 -or !$pass){throw 'Isolated synthetic test did not pass'}
             Write-Host 'LOCAL FIXTURE E2E PASS (exact candidate, not production)'
-          } catch {
-            if (Test-Path -LiteralPath $localLog) {
-              Get-Content -LiteralPath $localLog | ForEach-Object { if ($_ -match '^SYNTHETIC E2E (?:FAILURE STAGE|STAGE PASS): (preflight|certificate-ca|certificate-leaf|certificate-pfx|certificate-trust|certificate-fixture|package|install|enrollment|diagnostic|update|rollback|stop)$') { Write-Host $_ } }
-            }
-            throw 'Isolated synthetic test failed; no raw test logs emitted'
           } finally {
-            if (Test-Path -LiteralPath $localLog) { Remove-Item -LiteralPath $localLog -Force }
+            if($p){$p.Refresh();if(!$p.HasExited){try{& taskkill.exe /PID $p.Id /T /F *> $null}catch{}};$p.Dispose()}
+            foreach($file in @($stageFile,$localLog,$localErr)){if(Test-Path -LiteralPath $file){Remove-Item -LiteralPath $file -Force}}
           }
