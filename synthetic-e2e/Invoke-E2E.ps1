@@ -32,24 +32,70 @@ function Random-Token {
  try{$rng.GetBytes($bytes);return [Convert]::ToBase64String($bytes).TrimEnd('=').Replace('+','-').Replace('/','_')}finally{$rng.Dispose()}
 }
 function Api([string]$method,[string]$path,$data=$null){
- $args=@{Uri=('https://localhost/fixture/'+$path);Method=$method;Headers=@{Authorization='Bearer '+$script:admin};MaximumRedirection=0;TimeoutSec=8}
+ $args=@{Uri=('https://localhost/fixture/'+$path);Method=$method;Headers=@{Authorization='Bearer '+$script:admin};MaximumRedirection=0;TimeoutSec=8;UseBasicParsing=$true}
  if($null -ne $data){$args.ContentType='application/json';$args.Body=($data|ConvertTo-Json -Compress)}
  return Invoke-RestMethod @args
 }
 try{
- $script:labStage='certificate'
+ $script:labStage='certificate-ca'
  $key=Join-Path $lab 'tls-key.pem';$crt=Join-Path $lab 'tls-cert.pem'
- & openssl req -x509 -newkey rsa:2048 -sha256 -nodes -days 1 -subj '/CN=localhost' -addext 'subjectAltName=DNS:localhost' -addext 'extendedKeyUsage=serverAuth' -keyout $key -out $crt 2>$null
- Assert ($LASTEXITCODE -eq 0) 'Certificate creation failed'
- $cer=Join-Path $lab 'tls-cert.cer'
- & openssl x509 -in $crt -outform DER -out $cer
- Assert ($LASTEXITCODE -eq 0) 'Certificate conversion failed'
+ $caKey=Join-Path $lab 'ca-key.pem';$caCrt=Join-Path $lab 'ca-cert.pem'
+ $caConf=Join-Path $lab 'ca.cnf';$leafConf=Join-Path $lab 'leaf.cnf';$csr=Join-Path $lab 'tls.csr'
+ @'
+[req]
+prompt = no
+distinguished_name = dn
+x509_extensions = v3_ca
+[dn]
+CN = PCMonitor Disposable Synthetic Test CA
+[v3_ca]
+basicConstraints = critical,CA:true,pathlen:0
+keyUsage = critical,keyCertSign,cRLSign
+subjectKeyIdentifier = hash
+'@ | Set-Content -LiteralPath $caConf -Encoding ASCII
+ @'
+[req]
+prompt = no
+distinguished_name = dn
+[dn]
+CN = localhost
+[server]
+basicConstraints = critical,CA:false
+keyUsage = critical,digitalSignature,keyEncipherment
+extendedKeyUsage = serverAuth
+subjectAltName = DNS:localhost
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid,issuer
+'@ | Set-Content -LiteralPath $leafConf -Encoding ASCII
+ function Invoke-LabOpenSSL([string[]]$Arguments){
+   # PowerShell 5.1 treats native stderr as an error under Stop; capture it
+   # via subprocess handles instead, and enforce actual process exit status.
+   $quoted=($Arguments | ForEach-Object { '"' + $_ + '"' }) -join ' '
+   $p=Start-Process -FilePath (Get-Command openssl.exe).Source -ArgumentList $quoted -PassThru -NoNewWindow -RedirectStandardOutput (Join-Path $lab 'openssl.out') -RedirectStandardError (Join-Path $lab 'openssl.err')
+   try{if(!$p.WaitForExit(20000)){$p.Kill();throw 'Bounded OpenSSL timeout'}; Assert ($p.ExitCode -eq 0) 'OpenSSL process failed'}finally{$p.Dispose()}
+ }
+ Invoke-LabOpenSSL @('req','-x509','-newkey','rsa:2048','-sha256','-nodes','-days','1','-config',$caConf,'-keyout',$caKey,'-out',$caCrt)
+ Write-Host 'SYNTHETIC E2E STAGE PASS: certificate-ca'
+ $script:labStage='certificate-leaf'
+ Invoke-LabOpenSSL @('req','-new','-newkey','rsa:2048','-sha256','-nodes','-config',$leafConf,'-keyout',$key,'-out',$csr)
+ Invoke-LabOpenSSL @('x509','-req','-in',$csr,'-CA',$caCrt,'-CAkey',$caKey,'-CAcreateserial','-out',$crt,'-days','1','-sha256','-extfile',$leafConf,'-extensions','server')
+ Invoke-LabOpenSSL @('verify','-CAfile',$caCrt,'-purpose','sslserver','-verify_hostname','localhost',$crt)
+ Remove-Item -LiteralPath $caKey -Force
+ Write-Host 'SYNTHETIC E2E STAGE PASS: certificate-leaf'
+ $script:labStage='certificate-trust'
+ $cer=Join-Path $lab 'ca-cert.cer'
+ Invoke-LabOpenSSL @('x509','-in',$caCrt,'-outform','DER','-out',$cer)
  $cert=Import-Certificate -FilePath $cer -CertStoreLocation Cert:\CurrentUser\Root
+ Assert ($cert -and (Test-Path -LiteralPath ('Cert:\CurrentUser\Root\'+$cert.Thumbprint))) 'Temporary CA trust import failed'
+ Write-Host 'SYNTHETIC E2E STAGE PASS: certificate-trust'
+ [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12
+ $script:labStage='certificate-fixture'
  $script:admin=Random-Token;$adminFile=Join-Path $lab 'fixture-admin.txt'
  [IO.File]::WriteAllText($adminFile,$script:admin)
  $node=(Get-Command node.exe).Source
  $fixture=Start-Process -FilePath $node -ArgumentList @('"'+(Join-Path $PSScriptRoot 'fixture.mjs')+'"','"'+$key+'"','"'+$crt+'"','"'+$adminFile+'"') -PassThru -RedirectStandardOutput (Join-Path $lab 'fixture.log') -RedirectStandardError (Join-Path $lab 'fixture.err')
- Wait-Check {try{(Api GET health).test_only -eq $true}catch{$false}} 30
+ Wait-Check {if($fixture.HasExited){throw 'Fixture exited'};try{(Api GET health).test_only -eq $true}catch{$false}} 30
+ Write-Host 'SYNTHETIC E2E STAGE PASS: certificate-fixture'
  $script:labStage='package'
  & $setup --verify-package;Assert ($LASTEXITCODE -eq 0) 'Native setup verification failed'
  # Extract exact embedded bytes from the already hash-verified setup; do not

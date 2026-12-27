@@ -10,7 +10,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   isolated:
-    if: github.event.head_commit.message == 'Fix exact synthetic CI artifact extraction path (one retry)' && github.run_attempt == 1 && github.event.repository.private == false
+    if: github.event.head_commit.message == 'Isolate certificate diagnostics and temporary CA (one retry)' && github.run_attempt == 1 && github.event.repository.private == false
     runs-on: windows-2022
     timeout-minutes: 14
     steps:
@@ -41,7 +41,7 @@ jobs:
             Write-Host 'LOCAL FIXTURE E2E PASS (exact candidate, not production)'
           } catch {
             if (Test-Path -LiteralPath $localLog) {
-              Get-Content -LiteralPath $localLog | ForEach-Object { if ($_ -match '^SYNTHETIC E2E FAILURE STAGE: (preflight|certificate|package|install|enrollment|diagnostic|update|rollback|stop)$') { Write-Host $_ } }
+              Get-Content -LiteralPath $localLog | ForEach-Object { if ($_ -match '^SYNTHETIC E2E (?:FAILURE STAGE|STAGE PASS): (preflight|certificate-ca|certificate-leaf|certificate-trust|certificate-fixture|package|install|enrollment|diagnostic|update|rollback|stop)$') { Write-Host $_ } }
             }
             throw 'Isolated synthetic test failed; no raw test logs emitted'
           } finally {
