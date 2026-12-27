@@ -10,7 +10,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   isolated:
-    if: github.event.created == true && github.run_attempt == 1 && github.event.repository.private == false
+    if: github.event.head_commit.message == 'Fix exact synthetic CI artifact extraction path (one retry)' && github.run_attempt == 1 && github.event.repository.private == false
     runs-on: windows-2022
     timeout-minutes: 14
     steps:
@@ -26,6 +26,7 @@ jobs:
           run-id: 51926525619
           artifact-ids: 17903821030
           path: ${{ runner.temp }}/pcmonitor-exact-input
+          merge-multiple: true
       - name: Isolated Windows installation, diagnostic and rollback regression
         shell: powershell
         run: |
