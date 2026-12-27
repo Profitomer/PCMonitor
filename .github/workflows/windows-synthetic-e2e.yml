@@ -10,7 +10,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   isolated:
-    if: github.event.head_commit.message == 'Isolate certificate diagnostics and temporary CA (one retry)' && github.run_attempt == 1 && github.event.repository.private == false
+    if: github.event.head_commit.message == 'Use native Windows temporary CA for isolated TLS (one retry)' && github.run_attempt == 1 && github.event.repository.private == false
     runs-on: windows-2022
     timeout-minutes: 14
     steps:
@@ -33,7 +33,7 @@ jobs:
           $ErrorActionPreference='Stop'
           $setup=Join-Path $env:RUNNER_TEMP 'pcmonitor-exact-input\PCMonitorSetup-x64.exe'
           if ((Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash -ne 'AFF42BB1DA740DE7BF3FCCB7C4C1A163909AD3C394E02A027D03C8E78B78C96D') { throw 'Pinned artifact mismatch' }
-          foreach ($cmd in @('node.exe','openssl.exe','Get-ScheduledTask','Import-Certificate')) { $null=Get-Command $cmd -ErrorAction Stop }
+          foreach ($cmd in @('node.exe','New-SelfSignedCertificate','Export-PfxCertificate','Get-ScheduledTask','Import-Certificate')) { $null=Get-Command $cmd -ErrorAction Stop }
           $localLog=Join-Path $env:RUNNER_TEMP 'pcmonitor-e2e-local-output.log'
           try {
             & .\synthetic-e2e\Invoke-E2E.ps1 -SetupExe $setup -SetupSha256 'aff42bb1da740de7bf3fccb7c4c1a163909ad3c394e02a027d03c8e78b78c96d' -DisposableWindowsLab *> $localLog
@@ -41,7 +41,7 @@ jobs:
             Write-Host 'LOCAL FIXTURE E2E PASS (exact candidate, not production)'
           } catch {
             if (Test-Path -LiteralPath $localLog) {
-              Get-Content -LiteralPath $localLog | ForEach-Object { if ($_ -match '^SYNTHETIC E2E (?:FAILURE STAGE|STAGE PASS): (preflight|certificate-ca|certificate-leaf|certificate-trust|certificate-fixture|package|install|enrollment|diagnostic|update|rollback|stop)$') { Write-Host $_ } }
+              Get-Content -LiteralPath $localLog | ForEach-Object { if ($_ -match '^SYNTHETIC E2E (?:FAILURE STAGE|STAGE PASS): (preflight|certificate-ca|certificate-leaf|certificate-pfx|certificate-trust|certificate-fixture|package|install|enrollment|diagnostic|update|rollback|stop)$') { Write-Host $_ } }
             }
             throw 'Isolated synthetic test failed; no raw test logs emitted'
           } finally {

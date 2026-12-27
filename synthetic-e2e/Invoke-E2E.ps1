@@ -17,7 +17,7 @@ if((Test-Path (Split-Path $target)) -or (Get-ScheduledTask -TaskName PCMonitorAg
 if(Get-NetTCPConnection -LocalPort 443 -State Listen -ErrorAction SilentlyContinue){throw 'Port 443 is occupied'}
 $lab=Join-Path $env:RUNNER_TEMP ('PCMonitor-E2E-'+[Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory $lab|Out-Null
-$fixture=$null;$cert=$null;$testSucceeded=$false;$deviceId=$null;$script:labStage='preflight'
+$fixture=$null;$cert=$null;$ca=$null;$leaf=$null;$testSucceeded=$false;$deviceId=$null;$script:labStage='preflight'
 function Assert($v,[string]$msg){if(!$v){throw $msg}}
 function Wait-Check([scriptblock]$condition,[int]$seconds=120){
  $end=[DateTime]::UtcNow.AddSeconds($seconds)
@@ -38,63 +38,40 @@ function Api([string]$method,[string]$path,$data=$null){
 }
 try{
  $script:labStage='certificate-ca'
- $key=Join-Path $lab 'tls-key.pem';$crt=Join-Path $lab 'tls-cert.pem'
- $caKey=Join-Path $lab 'ca-key.pem';$caCrt=Join-Path $lab 'ca-cert.pem'
- $caConf=Join-Path $lab 'ca.cnf';$leafConf=Join-Path $lab 'leaf.cnf';$csr=Join-Path $lab 'tls.csr'
- @'
-[req]
-prompt = no
-distinguished_name = dn
-x509_extensions = v3_ca
-[dn]
-CN = PCMonitor Disposable Synthetic Test CA
-[v3_ca]
-basicConstraints = critical,CA:true,pathlen:0
-keyUsage = critical,keyCertSign,cRLSign
-subjectKeyIdentifier = hash
-'@ | Set-Content -LiteralPath $caConf -Encoding ASCII
- @'
-[req]
-prompt = no
-distinguished_name = dn
-[dn]
-CN = localhost
-[server]
-basicConstraints = critical,CA:false
-keyUsage = critical,digitalSignature,keyEncipherment
-extendedKeyUsage = serverAuth
-subjectAltName = DNS:localhost
-subjectKeyIdentifier = hash
-authorityKeyIdentifier = keyid,issuer
-'@ | Set-Content -LiteralPath $leafConf -Encoding ASCII
- function Invoke-LabOpenSSL([string[]]$Arguments){
-   # PowerShell 5.1 treats native stderr as an error under Stop; capture it
-   # via subprocess handles instead, and enforce actual process exit status.
-   $quoted=($Arguments | ForEach-Object { '"' + $_ + '"' }) -join ' '
-   $p=Start-Process -FilePath (Get-Command openssl.exe).Source -ArgumentList $quoted -PassThru -NoNewWindow -RedirectStandardOutput (Join-Path $lab 'openssl.out') -RedirectStandardError (Join-Path $lab 'openssl.err')
-   try{if(!$p.WaitForExit(20000)){$p.Kill();throw 'Bounded OpenSSL timeout'}; Assert ($p.ExitCode -eq 0) 'OpenSSL process failed'}finally{$p.Dispose()}
- }
- Invoke-LabOpenSSL @('req','-x509','-newkey','rsa:2048','-sha256','-nodes','-days','1','-config',$caConf,'-keyout',$caKey,'-out',$caCrt)
+ $ca=New-SelfSignedCertificate -Type Custom -Subject ('CN=PCMonitor Disposable CA '+[Guid]::NewGuid().ToString('N')) -CertStoreLocation 'Cert:\CurrentUser\My' -KeyAlgorithm RSA -KeyLength 2048 -HashAlgorithm SHA256 -KeyExportPolicy NonExportable -KeyUsage CertSign,CRLSign -TextExtension @('2.5.29.19={critical}{text}ca=1&pathlength=0') -NotBefore (Get-Date).AddMinutes(-5) -NotAfter (Get-Date).AddHours(2)
+ Assert ($ca.HasPrivateKey) 'Temporary CA private key missing'
  Write-Host 'SYNTHETIC E2E STAGE PASS: certificate-ca'
  $script:labStage='certificate-leaf'
- Invoke-LabOpenSSL @('req','-new','-newkey','rsa:2048','-sha256','-nodes','-config',$leafConf,'-keyout',$key,'-out',$csr)
- Invoke-LabOpenSSL @('x509','-req','-in',$csr,'-CA',$caCrt,'-CAkey',$caKey,'-CAcreateserial','-out',$crt,'-days','1','-sha256','-extfile',$leafConf,'-extensions','server')
- Invoke-LabOpenSSL @('verify','-CAfile',$caCrt,'-purpose','sslserver','-verify_hostname','localhost',$crt)
- Remove-Item -LiteralPath $caKey -Force
+ $leaf=New-SelfSignedCertificate -Type Custom -Subject 'CN=localhost' -DnsName localhost -CertStoreLocation 'Cert:\CurrentUser\My' -Signer $ca -KeyAlgorithm RSA -KeyLength 2048 -HashAlgorithm SHA256 -KeyExportPolicy Exportable -KeyUsage DigitalSignature,KeyEncipherment -TextExtension @('2.5.29.19={critical}{text}ca=0','2.5.29.37={text}1.3.6.1.5.5.7.3.1') -NotBefore (Get-Date).AddMinutes(-5) -NotAfter (Get-Date).AddHours(1)
+ Assert ($leaf.HasPrivateKey) 'Temporary leaf private key missing'
  Write-Host 'SYNTHETIC E2E STAGE PASS: certificate-leaf'
+ $script:labStage='certificate-pfx'
+ $pfx=Join-Path $lab 'tls.pfx';$passFile=Join-Path $lab 'fixture-pfx-password.txt';$pfxPass=Random-Token
+ [IO.File]::WriteAllText($passFile,$pfxPass)
+ $sec=ConvertTo-SecureString $pfxPass -AsPlainText -Force
+ $null=Export-PfxCertificate -Cert $leaf -FilePath $pfx -Password $sec -ChainOption EndEntityCertOnly -CryptoAlgorithmOption AES256_SHA256
+ $pfxPass=$null;$sec.Dispose()
+ Write-Host 'SYNTHETIC E2E STAGE PASS: certificate-pfx'
  $script:labStage='certificate-trust'
  $cer=Join-Path $lab 'ca-cert.cer'
- Invoke-LabOpenSSL @('x509','-in',$caCrt,'-outform','DER','-out',$cer)
+ $null=Export-Certificate -Cert $ca -FilePath $cer -Type CERT
  $cert=Import-Certificate -FilePath $cer -CertStoreLocation Cert:\CurrentUser\Root
- Assert ($cert -and (Test-Path -LiteralPath ('Cert:\CurrentUser\Root\'+$cert.Thumbprint))) 'Temporary CA trust import failed'
+ Assert ($cert -and $cert.Thumbprint -eq $ca.Thumbprint -and (Test-Path -LiteralPath ('Cert:\CurrentUser\Root\'+$cert.Thumbprint))) 'Temporary CA trust import failed'
+ $chain=New-Object Security.Cryptography.X509Certificates.X509Chain
+ try{
+  $chain.ChainPolicy.RevocationMode=[Security.Cryptography.X509Certificates.X509RevocationMode]::NoCheck
+  $null=$chain.ChainPolicy.ApplicationPolicy.Add((New-Object Security.Cryptography.Oid '1.3.6.1.5.5.7.3.1'))
+  Assert ($chain.Build($leaf) -and $chain.ChainElements.Count -eq 2 -and $chain.ChainElements[1].Certificate.Thumbprint -eq $ca.Thumbprint) 'Temporary CA chain validation failed'
+ }finally{$chain.Dispose()}
  Write-Host 'SYNTHETIC E2E STAGE PASS: certificate-trust'
  [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12
  $script:labStage='certificate-fixture'
  $script:admin=Random-Token;$adminFile=Join-Path $lab 'fixture-admin.txt'
  [IO.File]::WriteAllText($adminFile,$script:admin)
  $node=(Get-Command node.exe).Source
- $fixture=Start-Process -FilePath $node -ArgumentList @('"'+(Join-Path $PSScriptRoot 'fixture.mjs')+'"','"'+$key+'"','"'+$crt+'"','"'+$adminFile+'"') -PassThru -RedirectStandardOutput (Join-Path $lab 'fixture.log') -RedirectStandardError (Join-Path $lab 'fixture.err')
+ $fixture=Start-Process -FilePath $node -ArgumentList @('"'+(Join-Path $PSScriptRoot 'fixture.mjs')+'"','"'+$pfx+'"','"'+$passFile+'"','"'+$adminFile+'"','443','--pfx') -PassThru -RedirectStandardOutput (Join-Path $lab 'fixture.log') -RedirectStandardError (Join-Path $lab 'fixture.err')
  Wait-Check {if($fixture.HasExited){throw 'Fixture exited'};try{(Api GET health).test_only -eq $true}catch{$false}} 30
+ Remove-Item -LiteralPath $passFile,$pfx -Force
  Write-Host 'SYNTHETIC E2E STAGE PASS: certificate-fixture'
  $script:labStage='package'
  & $setup --verify-package;Assert ($LASTEXITCODE -eq 0) 'Native setup verification failed'
@@ -187,6 +164,7 @@ authorityKeyIdentifier = keyid,issuer
  try{if(Get-ScheduledTask $task -ErrorAction SilentlyContinue){Stop-ScheduledTask $task -ErrorAction SilentlyContinue;Unregister-ScheduledTask $task -Confirm:$false}}catch{$cleanupErrors+='task'}
  try{if($fixture -and !$fixture.HasExited){Stop-Process -Id $fixture.Id -Force}}catch{$cleanupErrors+='fixture process'}
  try{if($cert){Remove-Item -LiteralPath ('Cert:\CurrentUser\Root\'+$cert.Thumbprint)}}catch{$cleanupErrors+='certificate'}
+ try{foreach($item in @($leaf,$ca)){if($item){Remove-Item -LiteralPath ('Cert:\CurrentUser\My\'+$item.Thumbprint) -DeleteKey -Force}}}catch{$cleanupErrors+='certificate private keys'}
  try{if(Test-Path $target){Remove-Item -LiteralPath $target -Recurse -Force};if(Test-Path (Split-Path $target)){Remove-Item -LiteralPath (Split-Path $target) -Recurse -Force}}catch{$cleanupErrors+='synthetic install'}
  try{if(Test-Path $lab){Remove-Item -LiteralPath $lab -Recurse -Force}}catch{$cleanupErrors+='lab directory'}
  if($cleanupErrors.Count){throw ('Cleanup incomplete: '+($cleanupErrors -join ', '))}

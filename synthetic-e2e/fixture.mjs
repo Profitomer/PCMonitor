@@ -2,7 +2,7 @@
 import https from 'node:https';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-const [keyPath,certPath,adminPath,portArg='443']=process.argv.slice(2);
+const [keyPath,certPath,adminPath,portArg='443',mode='pem']=process.argv.slice(2);
 const port=Number(portArg);if(!Number.isInteger(port)||port<0||port>65535)throw Error('Bad loopback port');
 const expectedHost=()=>server.address().port===443?'localhost':'localhost:'+server.address().port;
 if(!keyPath||!certPath||!adminPath) throw Error('Usage: node fixture.mjs <key> <cert> <admin-token-file>');
@@ -17,7 +17,8 @@ const auth=(req)=>[...devices.values()].find(d=>d.token===bearer(req)&&!d.revoke
 const limitedBody=async(req)=>{let n=0,chunks=[];for await(const chunk of req){n+=chunk.length;if(n>128000)throw Error('size');chunks.push(chunk);}return JSON.parse(Buffer.concat(chunks).toString());};
 const snapshot=(d,x,kind)=>x?.device_id===d.id&&UUID.test(x.snapshot_id||'')&&x.kind===kind&&Number.isInteger(x.collected_at)&&Math.abs(Date.now()/1000-x.collected_at)<120&&Array.isArray(x.metrics?.top_processes)&&x.metrics.top_processes.every(p=>p.name==='redacted')&&(!x.software||x.software.length===0)&&(!x.startup||x.startup.length===0);
 function frame(data,opcode=1){const b=Buffer.from(data),head=b.length<126?Buffer.from([0x80|opcode,b.length]):Buffer.from([0x80|opcode,126,b.length>>8,b.length&255]);if(b.length>65535)throw Error('length');return Buffer.concat([head,b]);}
-const server=https.createServer({key:fs.readFileSync(keyPath),cert:fs.readFileSync(certPath),minVersion:'TLSv1.2'},async(req,res)=>{
+const tlsOptions=mode==='--pfx'?{pfx:fs.readFileSync(keyPath),passphrase:fs.readFileSync(certPath,'utf8').trim()}:{key:fs.readFileSync(keyPath),cert:fs.readFileSync(certPath)};
+const server=https.createServer({...tlsOptions,minVersion:'TLSv1.2'},async(req,res)=>{
  try{
   if(!['127.0.0.1','::ffff:127.0.0.1'].includes(req.socket.remoteAddress)||req.headers.host!==expectedHost()) return json(res,403,{error:'local-only'});
   const path=req.url;
