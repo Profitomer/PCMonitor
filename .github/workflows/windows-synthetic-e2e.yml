@@ -1,0 +1,48 @@
+name: PCMonitor Windows synthetic E2E (unreleased)
+on:
+  push:
+    branches: [pcmonitor-v063-e2e-r2-lab]
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: pcmonitor-v063-e2e-r2-lab
+  cancel-in-progress: false
+jobs:
+  isolated:
+    if: github.event.created == true && github.run_attempt == 1 && github.event.repository.private == false
+    runs-on: windows-2022
+    timeout-minutes: 14
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Download exact previous CI candidate without publishing it
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          github-token: ${{ github.token }}
+          repository: Profitomer/PCMonitor
+          run-id: 51926525619
+          artifact-ids: 17903821030
+          path: ${{ runner.temp }}/pcmonitor-exact-input
+      - name: Isolated Windows installation, diagnostic and rollback regression
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          $setup=Join-Path $env:RUNNER_TEMP 'pcmonitor-exact-input\PCMonitorSetup-x64.exe'
+          if ((Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash -ne 'AFF42BB1DA740DE7BF3FCCB7C4C1A163909AD3C394E02A027D03C8E78B78C96D') { throw 'Pinned artifact mismatch' }
+          foreach ($cmd in @('node.exe','openssl.exe','Get-ScheduledTask','Import-Certificate')) { $null=Get-Command $cmd -ErrorAction Stop }
+          $localLog=Join-Path $env:RUNNER_TEMP 'pcmonitor-e2e-local-output.log'
+          try {
+            & .\synthetic-e2e\Invoke-E2E.ps1 -SetupExe $setup -SetupSha256 'aff42bb1da740de7bf3fccb7c4c1a163909ad3c394e02a027d03c8e78b78c96d' -DisposableWindowsLab *> $localLog
+            if (!(Select-String -LiteralPath $localLog -SimpleMatch 'LOCAL FIXTURE E2E PASS' -Quiet)) { throw 'Expected synthetic success marker missing' }
+            Write-Host 'LOCAL FIXTURE E2E PASS (exact candidate, not production)'
+          } catch {
+            if (Test-Path -LiteralPath $localLog) {
+              Get-Content -LiteralPath $localLog | ForEach-Object { if ($_ -match '^SYNTHETIC E2E FAILURE STAGE: (preflight|certificate|package|install|enrollment|diagnostic|update|rollback|stop)$') { Write-Host $_ } }
+            }
+            throw 'Isolated synthetic test failed; no raw test logs emitted'
+          } finally {
+            if (Test-Path -LiteralPath $localLog) { Remove-Item -LiteralPath $localLog -Force }
+          }

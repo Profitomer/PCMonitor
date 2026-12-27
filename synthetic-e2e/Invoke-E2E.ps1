@@ -1,0 +1,149 @@
+# Source-only, never run on owner PC. Requires a disposable logged-on Windows user
+# with empty PCMonitor paths and a local test-only trust store.
+param(
+ [Parameter(Mandatory=$true)][string]$SetupExe,
+ [Parameter(Mandatory=$true)][ValidatePattern('^[a-fA-F0-9]{64}$')][string]$SetupSha256,
+ [Parameter(Mandatory=$true)][switch]$DisposableWindowsLab
+)
+$ErrorActionPreference='Stop'
+if(!$DisposableWindowsLab -or $env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or !$env:RUNNER_TEMP){throw 'Disposable GitHub Windows lab only'}
+if($env:OS -ne 'Windows_NT' -or $PSVersionTable.PSVersion.Major -ne 5){throw 'Requires Windows PowerShell 5.1'}
+if($SetupSha256.ToLowerInvariant() -ne 'aff42bb1da740de7bf3fccb7c4c1a163909ad3c394e02a027d03c8e78b78c96d'){throw 'This harness accepts only the pinned v0.6.3 candidate'}
+$setup=(Resolve-Path -LiteralPath $SetupExe).Path
+if((Get-FileHash $setup).Hash -ne $SetupSha256){throw 'Wrong outer EXE hash'}
+$target=Join-Path $env:LOCALAPPDATA 'PCMonitor\v6'
+$task='PCMonitorAgent-v6'
+if((Test-Path (Split-Path $target)) -or (Get-ScheduledTask -TaskName PCMonitorAgent,PCMonitorAgent-v6 -ErrorAction SilentlyContinue)){throw 'Existing installation: refuse to touch'}
+if(Get-NetTCPConnection -LocalPort 443 -State Listen -ErrorAction SilentlyContinue){throw 'Port 443 is occupied'}
+$lab=Join-Path $env:RUNNER_TEMP ('PCMonitor-E2E-'+[Guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory $lab|Out-Null
+$fixture=$null;$cert=$null;$testSucceeded=$false;$deviceId=$null;$script:labStage='preflight'
+function Assert($v,[string]$msg){if(!$v){throw $msg}}
+function Wait-Check([scriptblock]$condition,[int]$seconds=120){
+ $end=[DateTime]::UtcNow.AddSeconds($seconds)
+ do{if(& $condition){return};Start-Sleep -Seconds 2}while([DateTime]::UtcNow -lt $end)
+ throw 'Bounded assertion timed out'
+}
+function Assert-FreshReceipt([string]$id,[int64]$requestAt,[string]$cmd){
+ Wait-Check {$d=@((Api GET state).devices|Where-Object {$_.id -eq $id})[0];$d.connected -and $d.receipt.command_id -eq $cmd -and $d.receipt.received_at -ge $requestAt -and $d.receipt.agent_version -eq '0.6.1'}
+}
+function Random-Token {
+ $bytes=New-Object byte[] 32;$rng=[Security.Cryptography.RandomNumberGenerator]::Create()
+ try{$rng.GetBytes($bytes);return [Convert]::ToBase64String($bytes).TrimEnd('=').Replace('+','-').Replace('/','_')}finally{$rng.Dispose()}
+}
+function Api([string]$method,[string]$path,$data=$null){
+ $args=@{Uri=('https://localhost/fixture/'+$path);Method=$method;Headers=@{Authorization='Bearer '+$script:admin};MaximumRedirection=0;TimeoutSec=8}
+ if($null -ne $data){$args.ContentType='application/json';$args.Body=($data|ConvertTo-Json -Compress)}
+ return Invoke-RestMethod @args
+}
+try{
+ $script:labStage='certificate'
+ $key=Join-Path $lab 'tls-key.pem';$crt=Join-Path $lab 'tls-cert.pem'
+ & openssl req -x509 -newkey rsa:2048 -sha256 -nodes -days 1 -subj '/CN=localhost' -addext 'subjectAltName=DNS:localhost' -addext 'extendedKeyUsage=serverAuth' -keyout $key -out $crt 2>$null
+ Assert ($LASTEXITCODE -eq 0) 'Certificate creation failed'
+ $cer=Join-Path $lab 'tls-cert.cer'
+ & openssl x509 -in $crt -outform DER -out $cer
+ Assert ($LASTEXITCODE -eq 0) 'Certificate conversion failed'
+ $cert=Import-Certificate -FilePath $cer -CertStoreLocation Cert:\CurrentUser\Root
+ $script:admin=Random-Token;$adminFile=Join-Path $lab 'fixture-admin.txt'
+ [IO.File]::WriteAllText($adminFile,$script:admin)
+ $node=(Get-Command node.exe).Source
+ $fixture=Start-Process -FilePath $node -ArgumentList @('"'+(Join-Path $PSScriptRoot 'fixture.mjs')+'"','"'+$key+'"','"'+$crt+'"','"'+$adminFile+'"') -PassThru -RedirectStandardOutput (Join-Path $lab 'fixture.log') -RedirectStandardError (Join-Path $lab 'fixture.err')
+ Wait-Check {try{(Api GET health).test_only -eq $true}catch{$false}} 30
+ $script:labStage='package'
+ & $setup --verify-package;Assert ($LASTEXITCODE -eq 0) 'Native setup verification failed'
+ # Extract exact embedded bytes from the already hash-verified setup; do not
+ # execute interactive installer UI automatically. Only synthetic prompt values
+ # are injected into the actual INSTALL.ps1 process.
+ $package=Join-Path $lab 'package';New-Item -ItemType Directory $package|Out-Null
+ $assembly=[Reflection.Assembly]::LoadFile($setup)
+ $names=@('PCMonitorAgent.exe','pcmonitor-agent.ps1','INSTALL.ps1','UPDATE.ps1','VERIFY-PACKAGE.ps1','START.ps1','STOP.ps1','STATUS.ps1','SNAPSHOT.ps1','UNINSTALL.ps1','AGENT_SHA256.txt')
+ foreach($n in $names){$stream=$assembly.GetManifestResourceStream($n);Assert ($null -ne $stream) 'Embedded resource missing';$out=[IO.File]::Create((Join-Path $package $n));try{$stream.CopyTo($out)}finally{$stream.Dispose();$out.Dispose()}}
+ $manifest=(Get-FileHash (Join-Path $package 'AGENT_SHA256.txt')).Hash
+ $exeHash=(Get-FileHash (Join-Path $package 'PCMonitorAgent.exe')).Hash
+ & (Join-Path $package 'PCMonitorAgent.exe') --lab-selftest
+ Assert ($LASTEXITCODE -eq 0) 'Native host selftest failed'
+ $script:labStage='install'
+ $grant=(Api POST grant).grant
+ & {
+  param($package,$manifest,$exeHash,$grant)
+  # Restrict test prompt injection to this invocation only.
+  function Read-Host { param([string]$Prompt,[switch]$AsSecureString);if($AsSecureString){return ConvertTo-SecureString $grant -AsPlainText -Force};if($Prompt -like '*APPROVE*'){return 'APPROVE'};throw 'Unexpected prompt' }
+  & (Join-Path $package 'INSTALL.ps1') -BaseUrl 'https://localhost' -ExpectedManifestSha256 $manifest -ExpectedExeSha256 $exeHash
+ } $package $manifest $exeHash $grant
+ $grant=$null
+ $script:labStage='enrollment'
+ $state=Api GET state;Assert (@($state.devices).Count -eq 1) 'Enrollment not unique'
+ $d=@($state.devices)[0];$deviceId=$d.id
+ Assert ($d.startup -and $d.connected -and !$d.revoked) 'Startup receipt + channel missing'
+ # Baseline deliberately expects the actual reported legacy agent version; never label this a v0.6.4 result.
+ Assert ($d.startup.agent_version -eq '0.6.1') 'Unexpected baseline wire version; dedicated compatibility test needed'
+ Assert ((Get-ScheduledTask $task).State -eq 'Running') 'Scheduled task not running'
+ $s=Get-Content (Join-Path $target 'config.json') -Raw | ConvertFrom-Json
+ Assert ($s.protected -and !$s.device_token) 'Protected config missing or clear token present'
+ $secure=ConvertTo-SecureString -String ([string]$s.protected)
+ $ptr=[Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure)
+ try{$ownConfig=[Runtime.InteropServices.Marshal]::PtrToStringBSTR($ptr)|ConvertFrom-Json;Assert ($ownConfig.device_id -eq $deviceId -and $ownConfig.base_url -eq 'https://localhost' -and $ownConfig.device_token -match '^[A-Za-z0-9_-]{43}$') 'DPAPI enrollment roundtrip mismatch'}finally{[Runtime.InteropServices.Marshal]::ZeroFreeBSTR($ptr);$ownConfig=$null}
+ $acl=Get-Acl $target
+ Assert ($acl.AreAccessRulesProtected) 'Install ACL inherits permissions'
+ $sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+ foreach($a in $acl.Access){Assert (@($sid,'S-1-5-18') -contains $a.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value) 'Unexpected ACL principal'}
+ $script:labStage='diagnostic'
+ $requestAt=[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+ $cmd=(Api POST diagnostic @{id=$deviceId}).command_id
+ Assert-FreshReceipt $deviceId $requestAt $cmd
+ # Successful same-version update: exercise the actual UPDATE.ps1 before failure injection.
+ $script:labStage='update'
+ $beforeUpdate=[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+ $preUpdateConfig=(Get-FileHash (Join-Path $target 'config.json')).Hash
+ & (Join-Path $package 'UPDATE.ps1') -ExpectedManifestSha256 $manifest -ExpectedExeSha256 $exeHash
+ Assert ((Get-FileHash (Join-Path $target 'config.json')).Hash -eq $preUpdateConfig) 'Update changed enrollment'
+ Wait-Check {$d=@((Api GET state).devices)[0];$d.connected -and $d.startup.received_at -ge $beforeUpdate -and (Get-ScheduledTask $task).State -eq 'Running'}
+ $requestAt=[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds();$cmd=(Api POST diagnostic @{id=$deviceId}).command_id
+ Assert-FreshReceipt $deviceId $requestAt $cmd
+ # Deliberate same-version rollback regression: reject first startup after update;
+ # prior verified package must be restored; not proof of cross-version update safety.
+ $script:labStage='rollback'
+ $oldHashes=@{};foreach($n in $names){$oldHashes[$n]=(Get-FileHash (Join-Path $target $n)).Hash}
+ $oldConfig=(Get-FileHash (Join-Path $target 'config.json')).Hash
+ $null=Api POST reject-next-startup @{id=$deviceId}
+ $beforeRollback=[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+ $failed=$false
+ try{& (Join-Path $package 'UPDATE.ps1') -ExpectedManifestSha256 $manifest -ExpectedExeSha256 $exeHash}catch{$failed=$true}
+ Assert $failed 'Failure injection accepted update'
+ foreach($n in $names){Assert ((Get-FileHash (Join-Path $target $n)).Hash -eq $oldHashes[$n]) ('Rollback file mismatch: '+$n)}
+ Assert ((Get-FileHash (Join-Path $target 'config.json')).Hash -eq $oldConfig) 'Rollback changed enrollment'
+ Wait-Check {$d=@((Api GET state).devices)[0];$d.connected -and $d.startup.received_at -ge $beforeRollback -and (Get-ScheduledTask $task).State -eq 'Running'}
+ $requestAt=[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds();$cmd=(Api POST diagnostic @{id=$deviceId}).command_id
+ Assert-FreshReceipt $deviceId $requestAt $cmd
+ $script:labStage='stop'
+ & (Join-Path $target 'STOP.ps1')
+ Wait-Check {(Get-ScheduledTask $task).State -eq 'Disabled' -and -not @((Api GET state).devices)[0].connected}
+ # Manual updater must preserve stopped/disabled state (not silently restart).
+ & (Join-Path $package 'UPDATE.ps1') -ExpectedManifestSha256 $manifest -ExpectedExeSha256 $exeHash
+ Assert ((Get-ScheduledTask $task).State -eq 'Disabled') 'Update silently enabled disabled task'
+ Assert (-not @((Api GET state).devices)[0].connected) 'Update silently opened channel'
+ & (Join-Path $target 'START.ps1')
+ Wait-Check {$d=@((Api GET state).devices)[0];$d.connected -and (Get-ScheduledTask $task).State -eq 'Running'}
+ $requestAt=[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds();$cmd=(Api POST diagnostic @{id=$deviceId}).command_id
+ Assert-FreshReceipt $deviceId $requestAt $cmd
+ & (Join-Path $target 'STOP.ps1')
+ Wait-Check {(Get-ScheduledTask $task).State -eq 'Disabled' -and -not @((Api GET state).devices)[0].connected}
+ $null=Api POST revoke @{id=$deviceId}
+ Assert (@((Api GET state).devices)[0].revoked) 'Revocation missing'
+ $testSucceeded=$true
+}catch{
+ Write-Host ('SYNTHETIC E2E FAILURE STAGE: '+$script:labStage)
+ throw ('Synthetic E2E failed at '+$script:labStage+'; no sensitive details emitted')
+}finally{
+ $cleanupErrors=@()
+ try{if($deviceId -and $fixture -and !$fixture.HasExited){$null=Api POST revoke @{id=$deviceId}}}catch{$cleanupErrors+='fixture revoke'}
+ try{if(Get-ScheduledTask $task -ErrorAction SilentlyContinue){Stop-ScheduledTask $task -ErrorAction SilentlyContinue;Unregister-ScheduledTask $task -Confirm:$false}}catch{$cleanupErrors+='task'}
+ try{if($fixture -and !$fixture.HasExited){Stop-Process -Id $fixture.Id -Force}}catch{$cleanupErrors+='fixture process'}
+ try{if($cert){Remove-Item -LiteralPath ('Cert:\CurrentUser\Root\'+$cert.Thumbprint)}}catch{$cleanupErrors+='certificate'}
+ try{if(Test-Path $target){Remove-Item -LiteralPath $target -Recurse -Force};if(Test-Path (Split-Path $target)){Remove-Item -LiteralPath (Split-Path $target) -Recurse -Force}}catch{$cleanupErrors+='synthetic install'}
+ try{if(Test-Path $lab){Remove-Item -LiteralPath $lab -Recurse -Force}}catch{$cleanupErrors+='lab directory'}
+ if($cleanupErrors.Count){throw ('Cleanup incomplete: '+($cleanupErrors -join ', '))}
+}
+if(!$testSucceeded){throw 'E2E not verified'}
+Write-Host 'LOCAL FIXTURE E2E PASS (not real backend or production authorization)'
