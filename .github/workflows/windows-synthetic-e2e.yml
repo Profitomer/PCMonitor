@@ -10,7 +10,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   isolated:
-    if: github.event.head_commit.message == 'Validate PCMonitor update quiescence (one bounded lab run)' && github.run_attempt == 1 && github.event.repository.private == false
+    if: github.event.head_commit.message == 'Validate PCMonitor wrapper exit plumbing (one bounded lab run)' && github.run_attempt == 1 && github.event.repository.private == false
     runs-on: windows-2022
     timeout-minutes: 16
     steps:
@@ -30,9 +30,11 @@ jobs:
           if ($expected -notmatch '^[a-fA-F0-9]{64}$' -or (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash -ne $expected) { throw 'Same-job artifact mismatch' }
           Write-Host ('Unreleased candidate SHA256: '+$expected.ToLowerInvariant())
           foreach ($cmd in @('node.exe','New-SelfSignedCertificate','Export-PfxCertificate','Get-ScheduledTask','certutil.exe')) { $null=Get-Command $cmd -ErrorAction Stop }
-          $stageFile=Join-Path $env:RUNNER_TEMP 'pcmonitor-e2e-stage.txt'
-          $localLog=Join-Path $env:RUNNER_TEMP 'pcmonitor-e2e-local-output.log'
-          $localErr=Join-Path $env:RUNNER_TEMP 'pcmonitor-e2e-local-error.log'
+          $runNonce=[Guid]::NewGuid().ToString('N')
+          $stageFile=Join-Path $env:RUNNER_TEMP ('pcmonitor-e2e-stage-'+$runNonce+'.txt')
+          $localLog=Join-Path $env:RUNNER_TEMP ('pcmonitor-e2e-output-'+$runNonce+'.log')
+          $localErr=Join-Path $env:RUNNER_TEMP ('pcmonitor-e2e-error-'+$runNonce+'.log')
+          foreach($file in @($stageFile,$localLog,$localErr)){if(Test-Path -LiteralPath $file){throw 'Unexpected existing lab evidence file'}}
           $harness=(Resolve-Path .\synthetic-e2e\Invoke-E2E.ps1).Path
           $exe=(Get-Command powershell.exe).Source
           $p=$null
@@ -45,6 +47,10 @@ jobs:
           $exitedSeen=$false
           try {
             $p=Start-Process -FilePath $exe -ArgumentList @('-NoLogo','-NoProfile','-NonInteractive','-File',('"'+$harness+'"'),'-SetupExe',('"'+$setup+'"'),'-SetupSha256',$expected,'-DisposableWindowsLab','-StageFile',('"'+$stageFile+'"')) -PassThru -RedirectStandardOutput $localLog -RedirectStandardError $localErr
+            # Capture/cache the actual process handle before it exits. Windows PowerShell Start-Process
+            # with redirected output may otherwise lose ExitCode after the process departs.
+            $processHandle=$p.Handle
+            if($null -eq $processHandle -or $processHandle -eq [IntPtr]::Zero){throw 'Synthetic harness process handle unavailable'}
             do {
               if(Test-Path -LiteralPath $stageFile){
                 $lines=@(Get-Content -LiteralPath $stageFile -ErrorAction SilentlyContinue)
@@ -76,8 +82,31 @@ jobs:
               }
               Start-Sleep -Milliseconds 500
             }while($true)
-            if($p.ExitCode -ne 0 -or !$pass){throw 'Isolated synthetic test did not pass'}
+            # Keep both independent predicates: actual successful exit code and verified terminal evidence.
+            # Wait on the retained handle, with bounded extra time; null is failure, not zero.
+            if(!$p.WaitForExit(5000)){Write-Host 'PCM WRAPPER EXIT-WAIT-TIMEOUT';throw 'Synthetic harness exit unconfirmed'}
+            $exitCode=$p.ExitCode
+            if($null -eq $exitCode){Write-Host 'PCM WRAPPER EXIT-UNAVAILABLE';throw 'Synthetic harness exit code unavailable'}
+            if($exitCode -ne 0){Write-Host 'PCM WRAPPER EXIT-NONZERO';throw 'Synthetic harness returned failure'}
+            Write-Host 'PCM WRAPPER EXIT-ZERO'
+            if(!$pass){Write-Host 'PCM WRAPPER STREAM-COMPLETE-MISSING';throw 'Synthetic terminal marker not observed'}
+            Write-Host 'PCM WRAPPER STREAM-COMPLETE-SEEN'
+            if(!(Test-Path -LiteralPath $stageFile)){throw 'Synthetic evidence file absent'}
+            $finalLines=[string[]]@(Get-Content -LiteralPath $stageFile -ErrorAction Stop)
+            if(@($finalLines -cmatch '^SYNTHETIC E2E FAILURE STAGE:').Count -ne 0){Write-Host 'PCM WRAPPER FAILURE-MARKER';throw 'Synthetic failure marker present'}
+            $required=@('updated-passport-readback','rollback-passport-readback','restart-passport-readback','cleanup','complete')
+            $lastIndex=-1
+            foreach($requiredStage in $required){
+              $marker='SYNTHETIC E2E STAGE PASS: '+$requiredStage
+              $count=@($finalLines|Where-Object {$_ -ceq $marker}).Count
+              $index=[Array]::IndexOf($finalLines,$marker)
+              if($count -ne 1 -or $index -le $lastIndex){Write-Host 'PCM WRAPPER FINAL-EVIDENCE-INVALID';throw 'Synthetic final evidence absent, duplicated or out of order'}
+              $lastIndex=$index
+            }
+            if($lastIndex -ne ($finalLines.Length-1)){Write-Host 'PCM WRAPPER FINAL-MARKER-NOT-LAST';throw 'Synthetic complete marker is not the last record'}
+            Write-Host 'PCM WRAPPER FINAL-EVIDENCE-VERIFIED'
             Write-Host 'LOCAL FIXTURE E2E PASS (exact candidate, not production)'
+            exit 0
           } finally {
             if($p){$p.Refresh();if(!$p.HasExited){try{& taskkill.exe /PID $p.Id /T /F *> $null}catch{}};$p.Dispose()}
             foreach($file in @($stageFile,$localLog,$localErr)){if(Test-Path -LiteralPath $file){Remove-Item -LiteralPath $file -Force}}

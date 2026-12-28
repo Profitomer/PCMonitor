@@ -250,3 +250,5 @@ try{
 if(!$testSucceeded){throw 'E2E not verified'}
 Mark-LabStage 'STAGE PASS' 'complete'
 Write-Host 'LOCAL FIXTURE E2E PASS (not real backend or production authorization)'
+# Explicit successful process exit only after all assertions and verified cleanup.
+exit 0
