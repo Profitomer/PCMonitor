@@ -10,29 +10,25 @@ concurrency:
   cancel-in-progress: false
 jobs:
   isolated:
-    if: github.event.head_commit.message == 'Validate ephemeral machine root trust (one retry)' && github.run_attempt == 1 && github.event.repository.private == false
+    if: github.event.head_commit.message == 'Validate PCMonitor legacy hardware migration (one bounded lab run)' && github.run_attempt == 1 && github.event.repository.private == false
     runs-on: windows-2022
-    timeout-minutes: 14
+    timeout-minutes: 16
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
           fetch-depth: 1
-      - name: Download exact previous CI candidate without publishing it
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        with:
-          github-token: ${{ github.token }}
-          repository: Profitomer/PCMonitor
-          run-id: 51926525619
-          artifact-ids: 17903821030
-          path: ${{ runner.temp }}/pcmonitor-exact-input
-          merge-multiple: true
+      - name: Build exact checked-out source in same lab runner, no upload
+        shell: powershell
+        run: .\ci\build-candidate.ps1
       - name: Isolated Windows installation, diagnostic and rollback regression
         shell: powershell
         run: |
           $ErrorActionPreference='Stop'
-          $setup=Join-Path $env:RUNNER_TEMP 'pcmonitor-exact-input\PCMonitorSetup-x64.exe'
-          if ((Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash -ne 'AFF42BB1DA740DE7BF3FCCB7C4C1A163909AD3C394E02A027D03C8E78B78C96D') { throw 'Pinned artifact mismatch' }
+          $setup=Join-Path $env:GITHUB_WORKSPACE 'dist\PCMonitorSetup-x64.exe'
+          $expected=(Get-Content -LiteralPath (Join-Path $env:GITHUB_WORKSPACE 'dist\SHA256SUMS.txt') -Raw).Trim().Split(' ')[0]
+          if ($expected -notmatch '^[a-fA-F0-9]{64}$' -or (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash -ne $expected) { throw 'Same-job artifact mismatch' }
+          Write-Host ('Unreleased candidate SHA256: '+$expected.ToLowerInvariant())
           foreach ($cmd in @('node.exe','New-SelfSignedCertificate','Export-PfxCertificate','Get-ScheduledTask','certutil.exe')) { $null=Get-Command $cmd -ErrorAction Stop }
           $stageFile=Join-Path $env:RUNNER_TEMP 'pcmonitor-e2e-stage.txt'
           $localLog=Join-Path $env:RUNNER_TEMP 'pcmonitor-e2e-local-output.log'
@@ -47,12 +43,12 @@ jobs:
           $pass=$false
           $exitedSeen=$false
           try {
-            $p=Start-Process -FilePath $exe -ArgumentList @('-NoLogo','-NoProfile','-NonInteractive','-File',('"'+$harness+'"'),'-SetupExe',('"'+$setup+'"'),'-SetupSha256','aff42bb1da740de7bf3fccb7c4c1a163909ad3c394e02a027d03c8e78b78c96d','-DisposableWindowsLab','-StageFile',('"'+$stageFile+'"')) -PassThru -RedirectStandardOutput $localLog -RedirectStandardError $localErr
+            $p=Start-Process -FilePath $exe -ArgumentList @('-NoLogo','-NoProfile','-NonInteractive','-File',('"'+$harness+'"'),'-SetupExe',('"'+$setup+'"'),'-SetupSha256',$expected,'-DisposableWindowsLab','-StageFile',('"'+$stageFile+'"')) -PassThru -RedirectStandardOutput $localLog -RedirectStandardError $localErr
             do {
               if(Test-Path -LiteralPath $stageFile){
                 $lines=@(Get-Content -LiteralPath $stageFile -ErrorAction SilentlyContinue)
                 for($i=$seen;$i -lt $lines.Count;$i++){
-                  if($lines[$i] -match '^SYNTHETIC E2E (STAGE BEGIN|STAGE PASS|FAILURE STAGE): (preflight|certificate-ca|certificate-leaf|certificate-pfx|certificate-export|certificate-import|certificate-chain|certificate-fixture|package|install|enrollment|diagnostic|update|rollback|stop|cleanup|complete)$'){
+                  if($lines[$i] -match '^SYNTHETIC E2E (STAGE BEGIN|STAGE PASS|FAILURE STAGE): (preflight|certificate-ca|certificate-leaf|certificate-pfx|certificate-export|certificate-admin-guard|certificate-root-open|certificate-root-add|certificate-root-readback|certificate-chain|certificate-fixture|package|legacy-guard|install|enrollment|diagnostic|update|rollback|stop|cleanup|complete)$'){
                     $kind=$Matches[1];$stage=$Matches[2]
                     Write-Host $lines[$i]
                     if($kind -eq 'STAGE BEGIN'){$lastStage=$stage;$stageStarted=[DateTime]::UtcNow}

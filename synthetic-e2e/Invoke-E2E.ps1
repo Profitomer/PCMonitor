@@ -12,7 +12,8 @@ function Mark-LabStage([string]$kind,[string]$stage){[IO.File]::AppendAllText($S
 Set-LabStage 'preflight'
 if(!$DisposableWindowsLab -or $env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or !$env:RUNNER_TEMP){throw 'Disposable GitHub Windows lab only'}
 if($env:OS -ne 'Windows_NT' -or $PSVersionTable.PSVersion.Major -ne 5){throw 'Requires Windows PowerShell 5.1'}
-if($SetupSha256.ToLowerInvariant() -ne 'aff42bb1da740de7bf3fccb7c4c1a163909ad3c394e02a027d03c8e78b78c96d'){throw 'This harness accepts only the pinned v0.6.3 candidate'}
+$expectedSetup=Join-Path $env:GITHUB_WORKSPACE 'dist\PCMonitorSetup-x64.exe'
+if(!(Test-Path -LiteralPath $expectedSetup) -or (Resolve-Path -LiteralPath $SetupExe).Path -ne (Resolve-Path -LiteralPath $expectedSetup).Path){throw 'Only same-job checked-out build accepted'}
 $setup=(Resolve-Path -LiteralPath $SetupExe).Path
 if((Get-FileHash $setup).Hash -ne $SetupSha256){throw 'Wrong outer EXE hash'}
 $target=Join-Path $env:LOCALAPPDATA 'PCMonitor\v6'
@@ -21,7 +22,7 @@ if((Test-Path (Split-Path $target)) -or (Get-ScheduledTask -TaskName PCMonitorAg
 if(Get-NetTCPConnection -LocalPort 443 -State Listen -ErrorAction SilentlyContinue){throw 'Port 443 is occupied'}
 $lab=Join-Path $env:RUNNER_TEMP ('PCMonitor-E2E-'+[Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory $lab|Out-Null
-$fixture=$null;$cert=$null;$ca=$null;$leaf=$null;$testSucceeded=$false;$deviceId=$null
+$fixture=$null;$cert=$null;$ca=$null;$leaf=$null;$rootStore=$null;$testSucceeded=$false;$deviceId=$null;$legacyCreated=$false
 function Assert($v,[string]$msg){if(!$v){throw $msg}}
 function Wait-Check([scriptblock]$condition,[int]$seconds=120){
  $end=[DateTime]::UtcNow.AddSeconds($seconds)
@@ -63,16 +64,26 @@ try{
  Assert ($exported.Thumbprint -eq $ca.Thumbprint -and !$exported.HasPrivateKey) 'Exported CA mismatch'
  $exported.Dispose()
  Mark-LabStage 'STAGE PASS' 'certificate-export'
- Set-LabStage 'certificate-import'
+ Set-LabStage 'certificate-admin-guard'
  $principal=New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
  Assert ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) 'Ephemeral runner administrator required'
  Assert (!(Test-Path -LiteralPath ('Cert:\LocalMachine\Root\'+$ca.Thumbprint))) 'Root unexpectedly exists'
- $certutil=(Get-Command certutil.exe).Source
- $pTrust=Start-Process -FilePath $certutil -ArgumentList @('-f','-addstore','Root',('"'+$cer+'"')) -PassThru -NoNewWindow -RedirectStandardOutput (Join-Path $lab 'certutil.out') -RedirectStandardError (Join-Path $lab 'certutil.err')
- try{if(!$pTrust.WaitForExit(25000)){$pTrust.Kill();throw 'Certificate import timeout'};Assert ($pTrust.ExitCode -eq 0) 'Certificate import exit failure'}finally{$pTrust.Dispose()}
+ Mark-LabStage 'STAGE PASS' 'certificate-admin-guard'
+ Set-LabStage 'certificate-root-open'
+ $rootStore=New-Object System.Security.Cryptography.X509Certificates.X509Store('Root','LocalMachine')
+ $rootStore.Open([Security.Cryptography.X509Certificates.OpenFlags]::ReadWrite)
+ Mark-LabStage 'STAGE PASS' 'certificate-root-open'
+ Set-LabStage 'certificate-root-add'
+ $publicCa=New-Object Security.Cryptography.X509Certificates.X509Certificate2($cer)
+ try{
+  Assert ($publicCa.Thumbprint -eq $ca.Thumbprint -and !$publicCa.HasPrivateKey) 'Public CA mismatch'
+  $rootStore.Add($publicCa)
+ }finally{$publicCa.Dispose();$rootStore.Close();$rootStore=$null}
+ Mark-LabStage 'STAGE PASS' 'certificate-root-add'
+ Set-LabStage 'certificate-root-readback'
  $cert=Get-Item -LiteralPath ('Cert:\LocalMachine\Root\'+$ca.Thumbprint)
- Assert ($cert -and $cert.Thumbprint -eq $ca.Thumbprint -and (Test-Path -LiteralPath ('Cert:\LocalMachine\Root\'+$cert.Thumbprint))) 'Temporary CA trust import failed'
- Mark-LabStage 'STAGE PASS' 'certificate-import'
+ Assert ($cert -and $cert.Thumbprint -eq $ca.Thumbprint -and !$cert.HasPrivateKey) 'Temporary CA trust import failed'
+ Mark-LabStage 'STAGE PASS' 'certificate-root-readback'
  Set-LabStage 'certificate-chain'
  $chain=New-Object Security.Cryptography.X509Certificates.X509Chain
  try{
@@ -103,19 +114,38 @@ try{
  $exeHash=(Get-FileHash (Join-Path $package 'PCMonitorAgent.exe')).Hash
  & (Join-Path $package 'PCMonitorAgent.exe') --lab-selftest
  Assert ($LASTEXITCODE -eq 0) 'Native host selftest failed'
+ Set-LabStage 'legacy-guard'
+ # Benign synthetic legacy task, only after the disposable runner guards passed.
+ $legacyUser=[Security.Principal.WindowsIdentity]::GetCurrent().Name
+ $legacyAction=New-ScheduledTaskAction -Execute (Join-Path $env:SystemRoot 'System32\cmd.exe') -Argument '/d /c exit 0'
+ $legacyTrigger=New-ScheduledTaskTrigger -AtLogOn -User $legacyUser
+ $legacyPrincipal=New-ScheduledTaskPrincipal -UserId $legacyUser -LogonType Interactive -RunLevel Limited
+ Register-ScheduledTask -TaskName 'PCMonitorAgent' -Action $legacyAction -Trigger $legacyTrigger -Principal $legacyPrincipal -ErrorAction Stop|Out-Null
+ $legacyCreated=$true
+ $denied=$false
+ try{
+  & {
+   param($package,$manifest,$exeHash)
+   function Read-Host { param([string]$Prompt,[switch]$AsSecureString);if($Prompt -like '*APPROVE*'){return 'APPROVE'};throw 'Unexpected prompt' }
+   & (Join-Path $package 'INSTALL.ps1') -BaseUrl 'https://localhost' -ExpectedManifestSha256 $manifest -ExpectedExeSha256 $exeHash
+  } $package $manifest $exeHash
+ }catch{$denied=$_.Exception.Message -like '*ReenrollLegacy*'}
+ Assert ($denied -and (Get-ScheduledTask 'PCMonitorAgent').State -ne 'Disabled' -and @((Api GET state).devices).Count -eq 0 -and !(Test-Path $target)) 'Legacy guard failed'
+ Mark-LabStage 'STAGE PASS' 'legacy-guard'
  Set-LabStage 'install'
  $grant=(Api POST grant).grant
  & {
   param($package,$manifest,$exeHash,$grant)
   # Restrict test prompt injection to this invocation only.
-  function Read-Host { param([string]$Prompt,[switch]$AsSecureString);if($AsSecureString){return ConvertTo-SecureString $grant -AsPlainText -Force};if($Prompt -like '*APPROVE*'){return 'APPROVE'};throw 'Unexpected prompt' }
-  & (Join-Path $package 'INSTALL.ps1') -BaseUrl 'https://localhost' -ExpectedManifestSha256 $manifest -ExpectedExeSha256 $exeHash
+  function Read-Host { param([string]$Prompt,[switch]$AsSecureString);if($AsSecureString){return ConvertTo-SecureString $grant -AsPlainText -Force};if($Prompt -like '*APPROVE*'){return 'APPROVE'};if($Prompt -like '*REENROLL*'){return 'REENROLL'};throw 'Unexpected prompt' }
+  & (Join-Path $package 'INSTALL.ps1') -BaseUrl 'https://localhost' -ExpectedManifestSha256 $manifest -ExpectedExeSha256 $exeHash -ReenrollLegacy
  } $package $manifest $exeHash $grant
  $grant=$null
  Set-LabStage 'enrollment'
  $state=Api GET state;Assert (@($state.devices).Count -eq 1) 'Enrollment not unique'
  $d=@($state.devices)[0];$deviceId=$d.id
- Assert ($d.startup -and $d.connected -and !$d.revoked) 'Startup receipt + channel missing'
+ Assert ($d.startup -and $d.startup.hardware_verified -eq $true -and $d.connected -and !$d.revoked) 'Hardware passport, startup receipt or channel missing'
+ Assert ((Get-ScheduledTask 'PCMonitorAgent').State -eq 'Disabled') 'Legacy task not disabled after new receipt'
  # Baseline deliberately expects the actual reported legacy agent version; never label this a v0.6.4 result.
  Assert ($d.startup.agent_version -eq '0.6.1') 'Unexpected baseline wire version; dedicated compatibility test needed'
  Assert ((Get-ScheduledTask $task).State -eq 'Running') 'Scheduled task not running'
@@ -180,6 +210,8 @@ try{
  $cleanupErrors=@()
  try{if($deviceId -and $fixture -and !$fixture.HasExited){$null=Api POST revoke @{id=$deviceId}}}catch{$cleanupErrors+='fixture revoke'}
  try{if(Get-ScheduledTask $task -ErrorAction SilentlyContinue){Stop-ScheduledTask $task -ErrorAction SilentlyContinue;Unregister-ScheduledTask $task -Confirm:$false}}catch{$cleanupErrors+='task'}
+ try{if($legacyCreated){Unregister-ScheduledTask 'PCMonitorAgent' -Confirm:$false -ErrorAction Stop}}catch{$cleanupErrors+='synthetic legacy task'}
+ try{if($rootStore){$rootStore.Close()}}catch{$cleanupErrors+='root handle'}
  try{if($fixture -and !$fixture.HasExited){Stop-Process -Id $fixture.Id -Force}}catch{$cleanupErrors+='fixture process'}
  try{if($ca -and (Test-Path -LiteralPath ('Cert:\LocalMachine\Root\'+$ca.Thumbprint))){Remove-Item -LiteralPath ('Cert:\LocalMachine\Root\'+$ca.Thumbprint) -Force;Assert (!(Test-Path -LiteralPath ('Cert:\LocalMachine\Root\'+$ca.Thumbprint))) 'Temporary root cleanup failed'}}catch{$cleanupErrors+='certificate'}
  try{foreach($item in @($leaf,$ca)){if($item){Remove-Item -LiteralPath ('Cert:\CurrentUser\My\'+$item.Thumbprint) -DeleteKey -Force}}}catch{$cleanupErrors+='certificate private keys'}
