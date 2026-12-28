@@ -10,7 +10,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   isolated:
-    if: github.event.head_commit.message == 'Validate PCMonitor legacy hardware migration (one bounded lab run)' && github.run_attempt == 1 && github.event.repository.private == false
+    if: github.event.head_commit.message == 'Localize PCMonitor health gate (one bounded diagnostic run)' && github.run_attempt == 1 && github.event.repository.private == false
     runs-on: windows-2022
     timeout-minutes: 16
     steps:
@@ -40,6 +40,7 @@ jobs:
           $stageStarted=[DateTime]::UtcNow
           $deadline=$stageStarted.AddMinutes(12)
           $seen=0
+          $installSeen=0
           $pass=$false
           $exitedSeen=$false
           try {
@@ -48,7 +49,7 @@ jobs:
               if(Test-Path -LiteralPath $stageFile){
                 $lines=@(Get-Content -LiteralPath $stageFile -ErrorAction SilentlyContinue)
                 for($i=$seen;$i -lt $lines.Count;$i++){
-                  if($lines[$i] -match '^SYNTHETIC E2E (STAGE BEGIN|STAGE PASS|FAILURE STAGE): (preflight|certificate-ca|certificate-leaf|certificate-pfx|certificate-export|certificate-admin-guard|certificate-root-open|certificate-root-add|certificate-root-readback|certificate-chain|certificate-fixture|package|legacy-guard|install|enrollment|diagnostic|update|rollback|stop|cleanup|complete)$'){
+                  if($lines[$i] -match '^SYNTHETIC E2E (STAGE BEGIN|STAGE PASS|FAILURE STAGE): (preflight|atomic-replace-probe|atomic-replace-old-succeeded|atomic-replace-old-rejected|atomic-replace-fixed|certificate-ca|certificate-leaf|certificate-pfx|certificate-export|certificate-admin-guard|certificate-root-open|certificate-root-add|certificate-root-readback|certificate-chain|certificate-fixture|package|legacy-guard|install|enrollment|diagnostic|update|rollback|stop|cleanup|complete)$'){
                     $kind=$Matches[1];$stage=$Matches[2]
                     Write-Host $lines[$i]
                     if($kind -eq 'STAGE BEGIN'){$lastStage=$stage;$stageStarted=[DateTime]::UtcNow}
@@ -56,6 +57,14 @@ jobs:
                   }
                 }
                 $seen=$lines.Count
+              }
+              # Read local redirected output for exact static tokens only; never emit raw output or errors.
+              if(Test-Path -LiteralPath $localLog){
+                $installLines=@(Get-Content -LiteralPath $localLog -ErrorAction SilentlyContinue)
+                for($j=$installSeen;$j -lt $installLines.Count;$j++){
+                  if($installLines[$j] -match '^PCM INSTALL (consent-grant-received|acl-staging-ready|stage-verified|enrollment-accepted|protected-config-written|staging-moved|task-registered|task-start-requested|task-running|task-ready|task-queued|task-disabled|task-other-state|task-state-unavailable|agent-status-readable|agent-script-entered|agent-native-counters-unavailable|agent-config-checking|agent-config-missing|agent-config-invalid|agent-dpapi-unavailable|agent-credential-invalid|agent-config-validated|agent-existing-mutex|agent-startup-collecting|agent-report-sending|agent-startup-receipt|agent-startup-unconfirmed|agent-channel-connecting|agent-channel-connected|agent-channel-unavailable|agent-channel-offline|agent-other-status|startup-verified|channel-verified|native-process-verified|agent-status-not-readable|agent-status-not-created|task-result-success|task-result-agent-exit-1|task-result-agent-exit-2|task-result-agent-exit-3|task-result-running|task-result-not-run|task-result-user-not-logged-on|task-result-constraint|task-result-other|task-result-unavailable|health-timeout|health-gate-passed|legacy-disabled|install-failure|fixture-one-enrolled|fixture-enrollment-other|fixture-startup-present|fixture-startup-absent|fixture-hardware-verified|fixture-report-seen|fixture-report-not-seen|fixture-report-auth-rejected|fixture-report-schema-rejected|fixture-report-accepted|fixture-channel-seen|fixture-channel-not-seen|fixture-channel-accepted|fixture-evidence-unavailable)$'){Write-Host $installLines[$j]}
+                }
+                $installSeen=$installLines.Count
               }
               $p.Refresh()
               if($p.HasExited){if($exitedSeen){break};$exitedSeen=$true;Start-Sleep -Milliseconds 500;continue}

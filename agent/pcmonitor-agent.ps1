@@ -15,10 +15,11 @@ function UnixNow { return [int64]([DateTimeOffset]::UtcNow.ToUnixTimeSeconds()) 
 function Write-Atomic($path,$value) {
  $tmp=$path+'.tmp-'+[Guid]::NewGuid().ToString('N')
  $value | ConvertTo-Json -Depth 9 -Compress | Set-Content -LiteralPath $tmp -Encoding UTF8
- if(Test-Path -LiteralPath $path){[IO.File]::Replace($tmp,$path,$null)}else{[IO.File]::Move($tmp,$path)}
+ if(Test-Path -LiteralPath $path){[IO.File]::Replace($tmp,$path,[System.Management.Automation.Language.NullString]::Value)}else{[IO.File]::Move($tmp,$path)}
 }
 function Read-Local($path,$default) { try{return (Get-Content -LiteralPath $path -Raw -Encoding UTF8 | ConvertFrom-Json)}catch{return $default} }
 function Status($message,$ok=$true){try{Write-Atomic $statusFile @{timestamp=[DateTime]::UtcNow.ToString('o');success=$ok;message=$message;version='0.6.1';startup_verified=$script:startupVerified;channel_verified=$script:channelVerified;process=[Diagnostics.Process]::GetCurrentProcess().ProcessName}}catch{}}
+Status 'Agent script entered' $false
 function Get-SecretFromDpapi([string]$cipherText) {
  $secure=ConvertTo-SecureString -String $cipherText
  $ptr=[Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure)
@@ -152,6 +153,7 @@ function Run-Channel {
  while($attempt -lt 6){
   $ws=[Net.WebSockets.ClientWebSocket]::new();$cts=[Threading.CancellationTokenSource]::new(15000)
   try{
+   Status 'Diagnostic channel connecting' $false
    $ws.Options.SetRequestHeader('Authorization','Bearer '+$token);$ws.Options.KeepAliveInterval=[TimeSpan]::Zero
    $ws.ConnectAsync([Uri]($cfg.base_url.Replace('https://','wss://')+'/v2/channel'),$cts.Token).GetAwaiter().GetResult();$script:channelVerified=$true;Status 'Diagnostic channel connected (not a live response guarantee)'
    Try-Spool
@@ -175,19 +177,21 @@ function Run-Channel {
  Status 'Channel offline; restart agent manually to reconnect. Local emergency detection active.' $false
  while($true){Wait-Local 15}
 }
-if(!(Test-Path -LiteralPath $configFile)){throw 'v0.6 enrollment missing; no old token imported'}
+Status 'Enrollment config checking' $false
+if(!(Test-Path -LiteralPath $configFile)){Status 'Enrollment config missing' $false;throw 'v0.6 enrollment missing; no old token imported'}
 $record=Read-Local $configFile $null
-if(!$record -or $record.version -ne '0.6.1' -or !$record.protected){throw 'Invalid v0.6.1 enrollment'}
-$cfg=(Get-SecretFromDpapi ([string]$record.protected))|ConvertFrom-Json
+if(!$record -or $record.version -ne '0.6.1' -or !$record.protected){Status 'Enrollment config invalid' $false;throw 'Invalid v0.6.1 enrollment'}
+try{$cfg=(Get-SecretFromDpapi ([string]$record.protected))|ConvertFrom-Json}catch{Status 'Enrollment DPAPI unavailable' $false;throw}
 $uri=$null;if(![Uri]::TryCreate([string]$cfg.base_url,[UriKind]::Absolute,[ref]$uri) -or $uri.Scheme -ne 'https' -or $uri.Port -ne 443 -or $uri.UserInfo -or $uri.Query -or $uri.Fragment -or $uri.AbsolutePath -ne '/' -or $uri.GetLeftPart([UriPartial]::Authority) -ne [string]$cfg.base_url -or [string]$cfg.device_id -notmatch '^[a-f0-9-]{36}$'){throw 'Invalid pinned origin or enrollment'}
 $token=[string]$cfg.device_token;$cfg.device_token=$null
-if($token -notmatch '^[A-Za-z0-9_-]{43}$'){throw 'Invalid device credential'}
+if($token -notmatch '^[A-Za-z0-9_-]{43}$'){Status 'Enrollment credential invalid' $false;throw 'Invalid device credential'}
+Status 'Enrollment config validated' $false
 $null=Cheap-Sample
 if($Once){try{$x=Snapshot 'manual' $Inventory;$r=Send-Report $x;if(!$r.ok -or $r.snapshot_id -ne $x.snapshot_id){throw 'Manual report receipt missing'};Status 'Manual snapshot accepted';exit 0}catch{Status 'Manual snapshot not confirmed' $false;exit 1}}
 $mutex=[Threading.Mutex]::new($false,'Local\PCMonitorAgent-v6')
-if(!$mutex.WaitOne(0)){exit 0}
+if(!$mutex.WaitOne(0)){Status 'Existing agent mutex' $false;exit 0}
 try{
  Try-Spool
- try{$startup=Snapshot 'startup' $true;$r=Send-Report $startup;if(!$r.ok -or $r.snapshot_id -ne $startup.snapshot_id){throw 'Start receipt unknown'};$script:startupVerified=$true;Status 'Startup snapshot accepted'}catch{Status 'Startup snapshot not confirmed; no periodic resend' $false}
+ try{Status 'Startup collection beginning' $false;$startup=Snapshot 'startup' $true;Status 'Startup report sending' $false;$r=Send-Report $startup;if(!$r.ok -or $r.snapshot_id -ne $startup.snapshot_id){throw 'Start receipt unknown'};$script:startupVerified=$true;Status 'Startup snapshot accepted'}catch{Status 'Startup snapshot not confirmed; no periodic resend' $false}
  Run-Channel
 }finally{$mutex.ReleaseMutex();$mutex.Dispose();$token=$null}

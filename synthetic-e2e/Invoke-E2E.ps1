@@ -42,6 +42,15 @@ function Api([string]$method,[string]$path,$data=$null){
  return Invoke-RestMethod @args
 }
 try{
+ Set-LabStage 'atomic-replace-probe'
+ # Mechanical regression on new temporary files, exact previous File.Replace call.
+ $atomicSource=Join-Path $lab 'atomic-source.txt';$atomicDest=Join-Path $lab 'atomic-dest.txt'
+ [IO.File]::WriteAllText($atomicSource,'new');[IO.File]::WriteAllText($atomicDest,'old')
+ try{[IO.File]::Replace($atomicSource,$atomicDest,$null);Assert ([IO.File]::ReadAllText($atomicDest) -eq 'new') 'Old replacement unexpected';Mark-LabStage 'STAGE PASS' 'atomic-replace-old-succeeded'}catch{Mark-LabStage 'STAGE PASS' 'atomic-replace-old-rejected'}
+ [IO.File]::WriteAllText($atomicSource,'new-fixed');[IO.File]::WriteAllText($atomicDest,'old-fixed')
+ [IO.File]::Replace($atomicSource,$atomicDest,[System.Management.Automation.Language.NullString]::Value)
+ Assert ([IO.File]::ReadAllText($atomicDest) -eq 'new-fixed' -and !(Test-Path -LiteralPath $atomicSource)) 'Atomic replace fix failed'
+ Mark-LabStage 'STAGE PASS' 'atomic-replace-fixed'
  Set-LabStage 'certificate-ca'
  $ca=New-SelfSignedCertificate -Type Custom -Subject ('CN=PCMonitor Disposable CA '+[Guid]::NewGuid().ToString('N')) -CertStoreLocation 'Cert:\CurrentUser\My' -KeyAlgorithm RSA -KeyLength 2048 -HashAlgorithm SHA256 -KeyExportPolicy NonExportable -KeyUsage CertSign,CRLSign -TextExtension @('2.5.29.19={critical}{text}ca=1&pathlength=0') -NotBefore (Get-Date).AddMinutes(-5) -NotAfter (Get-Date).AddHours(2)
  Assert ($ca.HasPrivateKey) 'Temporary CA private key missing'
@@ -203,6 +212,20 @@ try{
  Assert (@((Api GET state).devices)[0].revoked) 'Revocation missing'
  $testSucceeded=$true
 }catch{
+ if($script:labStage -eq 'install' -and $fixture -and !$fixture.HasExited){
+  try{
+   $view=Api GET state;$e=$view.evidence;$ds=@($view.devices)
+   if($ds.Count -eq 1){Write-Host 'PCM INSTALL fixture-one-enrolled'}else{Write-Host 'PCM INSTALL fixture-enrollment-other'}
+   if(@($ds|Where-Object {$_.startup}).Count -gt 0){Write-Host 'PCM INSTALL fixture-startup-present'}else{Write-Host 'PCM INSTALL fixture-startup-absent'}
+   if(@($ds|Where-Object {$_.startup.hardware_verified -eq $true}).Count -gt 0){Write-Host 'PCM INSTALL fixture-hardware-verified'}
+   if($e.reportSeen){Write-Host 'PCM INSTALL fixture-report-seen'}else{Write-Host 'PCM INSTALL fixture-report-not-seen'}
+   if($e.reportAuthRejected){Write-Host 'PCM INSTALL fixture-report-auth-rejected'}
+   if($e.reportSchemaRejected){Write-Host 'PCM INSTALL fixture-report-schema-rejected'}
+   if($e.reportAccepted){Write-Host 'PCM INSTALL fixture-report-accepted'}
+   if($e.channelSeen){Write-Host 'PCM INSTALL fixture-channel-seen'}else{Write-Host 'PCM INSTALL fixture-channel-not-seen'}
+   if($e.channelAccepted){Write-Host 'PCM INSTALL fixture-channel-accepted'}
+  }catch{Write-Host 'PCM INSTALL fixture-evidence-unavailable'}
+ }
  Mark-LabStage 'FAILURE STAGE' $script:labStage
  throw ('Synthetic E2E failed at '+$script:labStage+'; no sensitive details emitted')
 }finally{
@@ -218,6 +241,7 @@ try{
  try{if(Test-Path $target){Remove-Item -LiteralPath $target -Recurse -Force};if(Test-Path (Split-Path $target)){Remove-Item -LiteralPath (Split-Path $target) -Recurse -Force}}catch{$cleanupErrors+='synthetic install'}
  try{if(Test-Path $lab){Remove-Item -LiteralPath $lab -Recurse -Force}}catch{$cleanupErrors+='lab directory'}
  if($cleanupErrors.Count){throw ('Cleanup incomplete: '+($cleanupErrors -join ', '))}
+ Mark-LabStage 'STAGE PASS' 'cleanup'
 }
 if(!$testSucceeded){throw 'E2E not verified'}
 Mark-LabStage 'STAGE PASS' 'complete'
