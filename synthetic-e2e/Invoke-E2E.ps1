@@ -177,7 +177,8 @@ try{
  $preUpdateConfig=(Get-FileHash (Join-Path $target 'config.json')).Hash
  & (Join-Path $package 'UPDATE.ps1') -ExpectedManifestSha256 $manifest -ExpectedExeSha256 $exeHash
  Assert ((Get-FileHash (Join-Path $target 'config.json')).Hash -eq $preUpdateConfig) 'Update changed enrollment'
- Wait-Check {$d=@((Api GET state).devices)[0];$d.connected -and $d.startup.received_at -ge $beforeUpdate -and (Get-ScheduledTask $task).State -eq 'Running'}
+ Wait-Check {$d=@((Api GET state).devices)[0];$d.connected -and $d.startup.hardware_verified -eq $true -and $d.startup.received_at -ge $beforeUpdate -and (Get-ScheduledTask $task).State -eq 'Running'}
+ Mark-LabStage 'STAGE PASS' 'updated-passport-readback'
  $requestAt=[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds();$cmd=(Api POST diagnostic @{id=$deviceId}).command_id
  Assert-FreshReceipt $deviceId $requestAt $cmd
  # Deliberate same-version rollback regression: reject first startup after update;
@@ -192,7 +193,8 @@ try{
  Assert $failed 'Failure injection accepted update'
  foreach($n in $names){Assert ((Get-FileHash (Join-Path $target $n)).Hash -eq $oldHashes[$n]) ('Rollback file mismatch: '+$n)}
  Assert ((Get-FileHash (Join-Path $target 'config.json')).Hash -eq $oldConfig) 'Rollback changed enrollment'
- Wait-Check {$d=@((Api GET state).devices)[0];$d.connected -and $d.startup.received_at -ge $beforeRollback -and (Get-ScheduledTask $task).State -eq 'Running'}
+ Wait-Check {$d=@((Api GET state).devices)[0];$d.connected -and $d.startup.hardware_verified -eq $true -and $d.startup.received_at -ge $beforeRollback -and (Get-ScheduledTask $task).State -eq 'Running'}
+ Mark-LabStage 'STAGE PASS' 'rollback-passport-readback'
  $requestAt=[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds();$cmd=(Api POST diagnostic @{id=$deviceId}).command_id
  Assert-FreshReceipt $deviceId $requestAt $cmd
  Set-LabStage 'stop'
@@ -202,8 +204,10 @@ try{
  & (Join-Path $package 'UPDATE.ps1') -ExpectedManifestSha256 $manifest -ExpectedExeSha256 $exeHash
  Assert ((Get-ScheduledTask $task).State -eq 'Disabled') 'Update silently enabled disabled task'
  Assert (-not @((Api GET state).devices)[0].connected) 'Update silently opened channel'
+ $beforeRestart=[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
  & (Join-Path $target 'START.ps1')
- Wait-Check {$d=@((Api GET state).devices)[0];$d.connected -and (Get-ScheduledTask $task).State -eq 'Running'}
+ Wait-Check {$d=@((Api GET state).devices)[0];$d.connected -and $d.startup.hardware_verified -eq $true -and $d.startup.received_at -ge $beforeRestart -and (Get-ScheduledTask $task).State -eq 'Running'}
+ Mark-LabStage 'STAGE PASS' 'restart-passport-readback'
  $requestAt=[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds();$cmd=(Api POST diagnostic @{id=$deviceId}).command_id
  Assert-FreshReceipt $deviceId $requestAt $cmd
  & (Join-Path $target 'STOP.ps1')
